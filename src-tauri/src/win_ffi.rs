@@ -92,8 +92,37 @@ pub const CP_OEMCP: UINT = 1;
 pub const TOKEN_ADJUST_PRIVILEGES: DWORD = 0x0020;
 pub const TOKEN_QUERY: DWORD = 0x0008;
 pub const SE_PRIVILEGE_ENABLED: DWORD = 0x0000_0002;
+pub const TOKEN_ELEVATION_CLASS: i32 = 20;
 pub const SYSTEM_MEMORY_LIST_INFORMATION: i32 = 80;
 pub const MEMORY_PURGE_STANDBY_LIST: u32 = 4;
+pub const SEE_MASK_NOCLOSEPROCESS: DWORD = 0x0000_0040;
+pub const SW_HIDE: i32 = 0;
+pub const INFINITE: DWORD = 0xFFFF_FFFF;
+
+#[repr(C)]
+#[derive(Default)]
+pub struct TOKEN_ELEVATION {
+    pub TokenIsElevated: DWORD,
+}
+
+#[repr(C)]
+pub struct SHELLEXECUTEINFOW {
+    pub cbSize: DWORD,
+    pub fMask: DWORD,
+    pub hwnd: HWND,
+    pub lpVerb: *const u16,
+    pub lpFile: *const u16,
+    pub lpParameters: *const u16,
+    pub lpDirectory: *const u16,
+    pub nShow: i32,
+    pub hInstApp: HANDLE,
+    pub lpIDList: *mut c_void,
+    pub lpClass: *const u16,
+    pub hkeyClass: HKEY,
+    pub dwHotKey: DWORD,
+    pub hIcon: HANDLE,
+    pub hProcess: HANDLE,
+}
 
 // SMBIOS signature 'RSMB'
 pub const RSMB_PROVIDER: DWORD = 0x5253_4D42;
@@ -305,6 +334,8 @@ extern "system" {
     pub fn GetCurrentThreadId() -> DWORD;
     pub fn GetCurrentProcessId() -> DWORD;
     pub fn GetCurrentProcess() -> HANDLE;
+    pub fn WaitForSingleObject(hHandle: HANDLE, dwMilliseconds: DWORD) -> DWORD;
+    pub fn GetExitCodeProcess(hProcess: HANDLE, lpExitCode: *mut DWORD) -> BOOL;
     pub fn CreateMutexW(
         lpMutexAttributes: *const c_void,
         bInitialOwner: BOOL,
@@ -401,6 +432,7 @@ extern "system" {
         phiconSmall: *mut HICON,
         nIcons: UINT,
     ) -> UINT;
+    pub fn ShellExecuteExW(pExecInfo: *mut SHELLEXECUTEINFOW) -> BOOL;
 }
 
 #[link(name = "advapi32")]
@@ -434,6 +466,13 @@ extern "system" {
         ProcessHandle: HANDLE,
         DesiredAccess: DWORD,
         TokenHandle: *mut HANDLE,
+    ) -> BOOL;
+    pub fn GetTokenInformation(
+        TokenHandle: HANDLE,
+        TokenInformationClass: i32,
+        TokenInformation: *mut c_void,
+        TokenInformationLength: DWORD,
+        ReturnLength: *mut DWORD,
     ) -> BOOL;
     pub fn LookupPrivilegeValueW(
         lpSystemName: *const u16,

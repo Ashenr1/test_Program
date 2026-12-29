@@ -1060,12 +1060,100 @@ fn reg_read_string(subkey: &str, value_name: &str) -> Option<String> {
 
 const AUTOSTART_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const AUTOSTART_NAME: &str = "GamePriorityBoosterV2";
+const AUTOSTART_TASK_NAME: &str = "GamePriorityBoosterV2";
 
-pub fn is_autostart_enabled() -> bool {
-    reg_read_string(AUTOSTART_KEY, AUTOSTART_NAME).is_some()
+static AUTOSTART_CACHE: Mutex<Option<(bool, Instant)>> = Mutex::new(None);
+
+pub fn is_elevated() -> bool {
+    unsafe {
+        let mut token: win_ffi::HANDLE = ptr::null_mut();
+        if win_ffi::OpenProcessToken(
+            win_ffi::GetCurrentProcess(),
+            win_ffi::TOKEN_QUERY,
+            &mut token,
+        ) == 0
+        {
+            return false;
+        }
+        let mut elev = win_ffi::TOKEN_ELEVATION::default();
+        let mut ret_len: u32 = 0;
+        let ok = win_ffi::GetTokenInformation(
+            token,
+            win_ffi::TOKEN_ELEVATION_CLASS,
+            &mut elev as *mut _ as *mut c_void,
+            size_of::<win_ffi::TOKEN_ELEVATION>() as u32,
+            &mut ret_len,
+        );
+        win_ffi::CloseHandle(token);
+        ok != 0 && elev.TokenIsElevated != 0
+    }
 }
 
-pub fn set_autostart(enabled: bool) -> bool {
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+fn schtasks_query_exists() -> bool {
+    Command::new("schtasks")
+        .args(["/Query", "/TN", AUTOSTART_TASK_NAME])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+fn run_schtasks(args: &[&str]) -> bool {
+    if is_elevated() {
+        return Command::new("schtasks")
+            .args(args)
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+    }
+
+    // Однократный запрос UAC для создания/удаления задачи с наивысшими правами
+    let joined = args
+        .iter()
+        .map(|a| {
+            if a.contains(' ') {
+                format!("\"{}\"", a)
+            } else {
+                (*a).to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+
+    let verb = win_ffi::to_wide("runas");
+    let file = win_ffi::to_wide("schtasks.exe");
+    let params = win_ffi::to_wide(&joined);
+    unsafe {
+        let mut sei: win_ffi::SHELLEXECUTEINFOW = zeroed();
+        sei.cbSize = size_of::<win_ffi::SHELLEXECUTEINFOW>() as u32;
+        sei.fMask = win_ffi::SEE_MASK_NOCLOSEPROCESS;
+        sei.lpVerb = verb.as_ptr();
+        sei.lpFile = file.as_ptr();
+        sei.lpParameters = params.as_ptr();
+        sei.nShow = win_ffi::SW_HIDE;
+        if win_ffi::ShellExecuteExW(&mut sei) == 0 {
+            return false;
+        }
+        let mut exit_code: u32 = 1;
+        if !sei.hProcess.is_null() {
+            win_ffi::WaitForSingleObject(sei.hProcess, win_ffi::INFINITE);
+            win_ffi::GetExitCodeProcess(sei.hProcess, &mut exit_code);
+            win_ffi::CloseHandle(sei.hProcess);
+        }
+        exit_code == 0
+    }
+}
+
+fn delete_legacy_run_autostart() {
     let sk = win_ffi::to_wide(AUTOSTART_KEY);
     let vn = win_ffi::to_wide(AUTOSTART_NAME);
     unsafe {
@@ -1076,31 +1164,119 @@ pub fn set_autostart(enabled: bool) -> bool {
             0,
             win_ffi::KEY_SET_VALUE,
             &mut key,
-        ) != 0
+        ) == 0
         {
+            let _ = win_ffi::RegDeleteValueW(key, vn.as_ptr());
+            win_ffi::RegCloseKey(key);
+        }
+    }
+}
+
+fn build_autostart_task_xml(exe_path: &Path) -> String {
+    let cmd = xml_escape(&exe_path.to_string_lossy());
+    let work_dir = xml_escape(
+        &exe_path
+            .parent()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+    );
+    format!(
+        concat!(
+            "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n",
+            "<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\r\n",
+            "  <RegistrationInfo>\r\n",
+            "    <Description>Приоритет Играм v2 (автозапуск с правами администратора)</Description>\r\n",
+            "  </RegistrationInfo>\r\n",
+            "  <Triggers>\r\n",
+            "    <LogonTrigger>\r\n",
+            "      <Enabled>true</Enabled>\r\n",
+            "    </LogonTrigger>\r\n",
+            "  </Triggers>\r\n",
+            "  <Principals>\r\n",
+            "    <Principal id=\"Author\">\r\n",
+            "      <LogonType>InteractiveToken</LogonType>\r\n",
+            "      <RunLevel>HighestAvailable</RunLevel>\r\n",
+            "    </Principal>\r\n",
+            "  </Principals>\r\n",
+            "  <Settings>\r\n",
+            "    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\r\n",
+            "    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\r\n",
+            "    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\r\n",
+            "    <AllowHardTerminate>true</AllowHardTerminate>\r\n",
+            "    <StartWhenAvailable>true</StartWhenAvailable>\r\n",
+            "    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>\r\n",
+            "    <AllowStartOnDemand>true</AllowStartOnDemand>\r\n",
+            "    <Enabled>true</Enabled>\r\n",
+            "    <Hidden>false</Hidden>\r\n",
+            "    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\r\n",
+            "    <Priority>7</Priority>\r\n",
+            "  </Settings>\r\n",
+            "  <Actions Context=\"Author\">\r\n",
+            "    <Exec>\r\n",
+            "      <Command>{cmd}</Command>\r\n",
+            "      <Arguments>--minimized</Arguments>\r\n",
+            "      <WorkingDirectory>{work_dir}</WorkingDirectory>\r\n",
+            "    </Exec>\r\n",
+            "  </Actions>\r\n",
+            "</Task>\r\n"
+        ),
+        cmd = cmd,
+        work_dir = work_dir
+    )
+}
+
+fn write_utf16le_bom(path: &Path, text: &str) -> std::io::Result<()> {
+    let mut bytes = Vec::with_capacity(2 + text.len() * 2);
+    bytes.extend_from_slice(&[0xFF, 0xFE]);
+    for u in text.encode_utf16() {
+        bytes.extend_from_slice(&u.to_le_bytes());
+    }
+    fs::write(path, bytes)
+}
+
+pub fn is_autostart_enabled() -> bool {
+    if let Ok(guard) = AUTOSTART_CACHE.lock() {
+        if let Some((val, ts)) = *guard {
+            if ts.elapsed() < Duration::from_secs(10) {
+                return val;
+            }
+        }
+    }
+    let val = schtasks_query_exists() || reg_read_string(AUTOSTART_KEY, AUTOSTART_NAME).is_some();
+    if let Ok(mut guard) = AUTOSTART_CACHE.lock() {
+        *guard = Some((val, Instant::now()));
+    }
+    val
+}
+
+pub fn set_autostart(enabled: bool) -> bool {
+    if let Ok(mut guard) = AUTOSTART_CACHE.lock() {
+        *guard = None;
+    }
+
+    if enabled {
+        let Ok(exe) = std::env::current_exe() else {
+            return false;
+        };
+        let xml = build_autostart_task_xml(&exe);
+        let xml_path = std::env::temp_dir().join("GamePriorityBoosterV2_autostart.xml");
+        if write_utf16le_bom(&xml_path, &xml).is_err() {
             return false;
         }
-        let ok = if enabled {
-            let Ok(exe) = std::env::current_exe() else {
-                win_ffi::RegCloseKey(key);
-                return false;
-            };
-            let cmd = format!("\"{}\" --minimized", exe.to_string_lossy());
-            let w = win_ffi::to_wide(&cmd);
-            win_ffi::RegSetValueExW(
-                key,
-                vn.as_ptr(),
-                0,
-                win_ffi::REG_SZ,
-                w.as_ptr() as *const u8,
-                (w.len() * 2) as u32,
-            ) == 0
-        } else {
-            let st = win_ffi::RegDeleteValueW(key, vn.as_ptr());
-            st == 0 || st == 2 // ERROR_FILE_NOT_FOUND
-        };
-        win_ffi::RegCloseKey(key);
+        let xml_str = xml_path.to_string_lossy().into_owned();
+        let ok = run_schtasks(&["/Create", "/TN", AUTOSTART_TASK_NAME, "/XML", &xml_str, "/F"]);
+        let _ = fs::remove_file(&xml_path);
+        if ok {
+            delete_legacy_run_autostart();
+        }
         ok
+    } else {
+        delete_legacy_run_autostart();
+        if schtasks_query_exists() {
+            run_schtasks(&["/Delete", "/TN", AUTOSTART_TASK_NAME, "/F"])
+        } else {
+            true
+        }
     }
 }
 

@@ -254,6 +254,10 @@
     $("optSuspendStore").checked = Boolean(config.suspend_winstore_on_game);
     $("optPauseGamingSvcs").checked = Boolean(config.pause_gamingservices_on_game);
     $("optAutostart").checked = Boolean(autostart_enabled);
+    if ($("autostartDesc")) {
+      const role = snapshot.is_admin ? "сейчас запущено от администратора" : "сейчас обычные права";
+      $("autostartDesc").textContent = `Через Планировщик заданий (тихий старт с правами администратора без UAC) • ${role}`;
+    }
     if (document.activeElement !== $("optHotkey")) {
       $("optHotkey").value = config.hotkey || "Ctrl+Alt+G";
     }
@@ -1236,7 +1240,7 @@
     $("optAutostart").addEventListener("change", async () => {
       const ok = await invoke("set_autostart", { enabled: $("optAutostart").checked });
       $("optAutostart").checked = ok;
-      toast(ok ? "Автозапуск с Windows включён" : "Автозапуск выключен");
+      toast(ok ? "Автозапуск с правами администратора включён (Планировщик заданий)" : "Автозапуск выключен (или запрос прав отменён)");
     });
     $("btnSaveHotkey").addEventListener("click", () => {
       const hk = $("optHotkey").value.trim();
@@ -1268,6 +1272,7 @@
     last_freed_mb: 642.5,
     last_temp_freed_mb: 0,
     autostart_enabled: true,
+    is_admin: false,
     ram: { total_gb: 32, used_gb: 11.4, available_gb: 20.6, percent: 36 },
     running_games: { "dota2.exe": { pid: 1234, priority_code: 0x8000, priority_name: "Выше среднего" } },
     config: {
