@@ -1,0 +1,20 @@
+# Rust / Tauri build artifacts
+/src-tauri/target/
+
+# Node dependencies
+/node_modules/
+
+# Compiled binaries
+*.exe
+*.pdb
+
+# Local user config & runtime state (may contain personal paths)
+/config.json
+/recovery_state.json
+*.log
+
+# OS / Editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

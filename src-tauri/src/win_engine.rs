@@ -1,0 +1,1955 @@
+//! Системный движок Windows на прямых Win32 API:
+//! - Приоритеты процессов и EcoQoS (Efficiency Mode)
+//! - Безопасная заморозка/разморозка (NtSuspendProcess / NtResumeProcess)
+//! - Сжатие Working Set фоновых процессов (EmptyWorkingSet)
+//! - Управление схемами питания (powercfg)
+//! - Телеметрия: RAM, SMBIOS частота ОЗУ, CPU, GPU 3D (PDH), TCP пинг, Atlas пинг
+//! - Умная очистка кэшей (%TEMP%, Steam htmlcache, AMD shader, D3DSCache, Корзина)
+//! - Поиск .exe игр (запущенные, Epic manifests, Steam libraries)
+//! - Извлечение иконок из .exe в PNG data URL
+//! - Динамическая генерация иконки для системного трея
+//! - Автозапуск (HKCU Run) и глобальные горячие клавиши (RegisterHotKey)
+
+use crate::win_ffi::{
+    self, BITMAPINFO, BITMAPINFOHEADER, FILETIME, HBITMAP, HDC, HICON, HKEY,
+    MEMORYSTATUSEX, MIB_TCPROW_OWNER_PID, MSG, PDH_FMT_COUNTERVALUE, PDH_HCOUNTER, PDH_HQUERY,
+    PROCESSENTRY32W, PROCESS_MEMORY_COUNTERS, PROCESS_POWER_THROTTLING_STATE, RECT,
+    SHQUERYRBINFO,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::ffi::c_void;
+use std::fs;
+use std::mem::{size_of, zeroed};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::ptr;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime};
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+pub const PROTECTED_SYSTEM_PROCS: &[&str] = &[
+    "system",
+    "system idle process",
+    "idle",
+    "registry",
+    "smss.exe",
+    "csrss.exe",
+    "wininit.exe",
+    "services.exe",
+    "lsass.exe",
+    "winlogon.exe",
+    "svchost.exe",
+    "dwm.exe",
+    "fontdrvhost.exe",
+    "sihost.exe",
+    "taskhostw.exe",
+    "explorer.exe",
+    "audiodg.exe",
+    "msmpeng.exe",
+    "nissrv.exe",
+    "securityhealthservice.exe",
+    "spoolsv.exe",
+    "ctfmon.exe",
+    "conhost.exe",
+    "runtimebroker.exe",
+    "startmenuexperiencehost.exe",
+    "shellexperiencehost.exe",
+    "searchhost.exe",
+    "textinputhost.exe",
+    "vgc.exe",
+    "vgtray.exe",
+    "faceitservice.exe",
+    "easyanticheat.exe",
+    "easyanticheat_eos.exe",
+    "beservice.exe",
+];
+
+pub fn is_protected_system_proc(name_lower: &str) -> bool {
+    PROTECTED_SYSTEM_PROCS.contains(&name_lower)
+}
+
+pub fn priority_name(code: u32) -> &'static str {
+    match code {
+        win_ffi::IDLE_PRIORITY_CLASS => "Idle",
+        win_ffi::BELOW_NORMAL_PRIORITY_CLASS => "Ниже среднего",
+        win_ffi::NORMAL_PRIORITY_CLASS => "Обычный",
+        win_ffi::ABOVE_NORMAL_PRIORITY_CLASS => "Выше среднего",
+        win_ffi::HIGH_PRIORITY_CLASS => "Высокий",
+        _ => "Неизвестно",
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RamStats {
+    pub total_gb: f64,
+    pub available_gb: f64,
+    pub used_gb: f64,
+    pub percent: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RamHardwareInfo {
+    pub speed_mhz: u32,
+    pub ddr_type: String,
+    pub modules: usize,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PowerPlan {
+    pub guid: String,
+    pub name: String,
+    pub active: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GroupedProcess {
+    pub exe: String,
+    pub display_name: String,
+    pub pids: Vec<u32>,
+    pub ram_mb: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AtlasPingInfo {
+    pub running: bool,
+    pub connected: bool,
+    pub host: String,
+    pub ping_ms: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CacheTarget {
+    pub key: String,
+    pub title: String,
+    pub desc: String,
+    pub size_mb: f64,
+    pub paths: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct RawProcessInfo {
+    pub pid: u32,
+    pub name: String,
+    pub name_lower: String,
+}
+
+fn round1(v: f64) -> f64 {
+    (v * 10.0).round() / 10.0
+}
+
+pub fn get_ram_stats() -> RamStats {
+    let mut status = MEMORYSTATUSEX {
+        dwLength: size_of::<MEMORYSTATUSEX>() as u32,
+        dwMemoryLoad: 0,
+        ullTotalPhys: 0,
+        ullAvailPhys: 0,
+        ullTotalPageFile: 0,
+        ullAvailPageFile: 0,
+        ullTotalVirtual: 0,
+        ullAvailVirtual: 0,
+        ullAvailExtendedVirtual: 0,
+    };
+    unsafe {
+        win_ffi::GlobalMemoryStatusEx(&mut status);
+    }
+    let gb = (1024.0_f64).powi(3);
+    let total = status.ullTotalPhys as f64 / gb;
+    let avail = status.ullAvailPhys as f64 / gb;
+    let used = (total - avail).max(0.0);
+    let pct = if total > 0.0 {
+        ((used / total) * 100.0).round().clamp(0.0, 100.0) as u32
+    } else {
+        status.dwMemoryLoad
+    };
+    RamStats {
+        total_gb: round1(total),
+        available_gb: round1(avail),
+        used_gb: round1(used),
+        percent: pct,
+    }
+}
+
+/// Читает частоту и тип модулей ОЗУ напрямую из SMBIOS Type 17 (без COM/WMI).
+pub fn get_ram_hardware_info() -> RamHardwareInfo {
+    static CACHE: OnceLock<RamHardwareInfo> = OnceLock::new();
+    CACHE
+        .get_or_init(|| {
+            let mut info = read_smbios_ram_info();
+            if info.speed_mhz == 0 {
+                info.label = "—".to_string();
+            }
+            info
+        })
+        .clone()
+}
+
+fn read_smbios_ram_info() -> RamHardwareInfo {
+    let empty = RamHardwareInfo {
+        speed_mhz: 0,
+        ddr_type: String::new(),
+        modules: 0,
+        label: "—".to_string(),
+    };
+    let size = unsafe {
+        win_ffi::GetSystemFirmwareTable(win_ffi::RSMB_PROVIDER, 0, ptr::null_mut(), 0)
+    };
+    if size < 8 {
+        return empty;
+    }
+    let mut buf = vec![0u8; size as usize];
+    let written = unsafe {
+        win_ffi::GetSystemFirmwareTable(
+            win_ffi::RSMB_PROVIDER,
+            0,
+            buf.as_mut_ptr() as *mut c_void,
+            size,
+        )
+    };
+    if written < 8 {
+        return empty;
+    }
+    let table_len = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]) as usize;
+    let data = &buf[8..buf.len().min(8 + table_len)];
+
+    let mut pos = 0usize;
+    let mut speeds: Vec<u32> = Vec::new();
+    let mut ddr_type = String::new();
+
+    while pos + 4 <= data.len() {
+        let stype = data[pos];
+        let slen = data[pos + 1] as usize;
+        if slen < 4 || pos + slen > data.len() {
+            break;
+        }
+        if stype == 127 {
+            break;
+        }
+        if stype == 17 && slen >= 0x17 {
+            let dev_size = u16::from_le_bytes([data[pos + 0x0C], data[pos + 0x0D]]);
+            if dev_size != 0 && dev_size != 0xFFFF {
+                let speed = u16::from_le_bytes([data[pos + 0x15], data[pos + 0x16]]) as u32;
+                let cfg_speed = if slen >= 0x22 {
+                    u16::from_le_bytes([data[pos + 0x20], data[pos + 0x21]]) as u32
+                } else {
+                    0
+                };
+                let eff = if cfg_speed > 0 && cfg_speed < 20000 {
+                    cfg_speed
+                } else if speed > 0 && speed < 20000 {
+                    speed
+                } else {
+                    0
+                };
+                if eff > 0 {
+                    speeds.push(eff);
+                }
+                if ddr_type.is_empty() {
+                    ddr_type = match data[pos + 0x12] {
+                        20 => "DDR",
+                        21 => "DDR2",
+                        24 => "DDR3",
+                        26 => "DDR4",
+                        34 => "DDR5",
+                        _ => "",
+                    }
+                    .to_string();
+                }
+            }
+        }
+        // Skip string section (double NUL)
+        let mut next = pos + slen;
+        while next + 1 < data.len() {
+            if data[next] == 0 && data[next + 1] == 0 {
+                next += 2;
+                break;
+            }
+            next += 1;
+        }
+        pos = next;
+    }
+
+    let speed_mhz = speeds.iter().copied().max().unwrap_or(0);
+    let label = if speed_mhz > 0 && !ddr_type.is_empty() {
+        format!("{} {} МГц", ddr_type, speed_mhz)
+    } else if speed_mhz > 0 {
+        format!("{} МГц", speed_mhz)
+    } else {
+        "—".to_string()
+    };
+
+    RamHardwareInfo {
+        speed_mhz,
+        ddr_type,
+        modules: speeds.len(),
+        label,
+    }
+}
+
+pub fn get_cpu_percent() -> u32 {
+    static PREV: Mutex<Option<(u64, u64, u64)>> = Mutex::new(None);
+    let read = || -> (u64, u64, u64) {
+        let mut idle = FILETIME::default();
+        let mut kernel = FILETIME::default();
+        let mut user = FILETIME::default();
+        unsafe { win_ffi::GetSystemTimes(&mut idle, &mut kernel, &mut user) };
+        (idle.to_u64(), kernel.to_u64(), user.to_u64())
+    };
+
+    let mut guard = PREV.lock().unwrap();
+    let prev = match *guard {
+        Some(p) => p,
+        None => {
+            let p = read();
+            thread::sleep(Duration::from_millis(180));
+            p
+        }
+    };
+    let cur = read();
+    *guard = Some(cur);
+
+    let d_idle = cur.0.saturating_sub(prev.0);
+    let d_kernel = cur.1.saturating_sub(prev.1);
+    let d_user = cur.2.saturating_sub(prev.2);
+    let total = d_kernel.saturating_add(d_user);
+    if total == 0 {
+        return 0;
+    }
+    let busy = total.saturating_sub(d_idle);
+    ((busy as f64 / total as f64) * 100.0).round().clamp(0.0, 100.0) as u32
+}
+
+pub fn get_gpu_3d_percent() -> Option<u32> {
+    let wildcard = win_ffi::to_wide(r"\GPU Engine(*engtype_3D)\Utilization Percentage");
+    unsafe {
+        let mut needed: u32 = 0;
+        win_ffi::PdhExpandWildCardPathW(ptr::null(), wildcard.as_ptr(), ptr::null_mut(), &mut needed, 0);
+        if needed < 2 {
+            return None;
+        }
+        let mut buf = vec![0u16; needed as usize];
+        let st = win_ffi::PdhExpandWildCardPathW(
+            ptr::null(),
+            wildcard.as_ptr(),
+            buf.as_mut_ptr(),
+            &mut needed,
+            0,
+        );
+        if st != 0 {
+            return None;
+        }
+
+        let mut query: PDH_HQUERY = ptr::null_mut();
+        if win_ffi::PdhOpenQueryW(ptr::null(), 0, &mut query) != 0 || query.is_null() {
+            return None;
+        }
+
+        let mut counters: Vec<PDH_HCOUNTER> = Vec::new();
+        let mut start = 0usize;
+        while start < buf.len() && buf[start] != 0 {
+            let end = buf[start..]
+                .iter()
+                .position(|&c| c == 0)
+                .map(|p| start + p)
+                .unwrap_or(buf.len());
+            if end > start {
+                let mut path = buf[start..end].to_vec();
+                path.push(0);
+                let mut counter: PDH_HCOUNTER = ptr::null_mut();
+                if win_ffi::PdhAddEnglishCounterW(query, path.as_ptr(), 0, &mut counter) == 0
+                    && !counter.is_null()
+                {
+                    counters.push(counter);
+                }
+            }
+            start = end + 1;
+        }
+
+        if counters.is_empty() {
+            win_ffi::PdhCloseQuery(query);
+            return None;
+        }
+
+        win_ffi::PdhCollectQueryData(query);
+        thread::sleep(Duration::from_millis(140));
+        win_ffi::PdhCollectQueryData(query);
+
+        let mut total = 0.0_f64;
+        for c in counters {
+            let mut ctype: u32 = 0;
+            let mut val: PDH_FMT_COUNTERVALUE = zeroed();
+            if win_ffi::PdhGetFormattedCounterValue(c, win_ffi::PDH_FMT_DOUBLE, &mut ctype, &mut val) == 0 {
+                let d = val.value.doubleValue;
+                if d.is_finite() && d > 0.0 {
+                    total += d;
+                }
+            }
+        }
+        win_ffi::PdhCloseQuery(query);
+        Some(total.round().clamp(0.0, 100.0) as u32)
+    }
+}
+
+pub fn list_processes() -> Vec<RawProcessInfo> {
+    let mut out = Vec::new();
+    unsafe {
+        let snap = win_ffi::CreateToolhelp32Snapshot(win_ffi::TH32CS_SNAPPROCESS, 0);
+        if snap == win_ffi::INVALID_HANDLE_VALUE || snap.is_null() {
+            return out;
+        }
+        let mut pe: PROCESSENTRY32W = zeroed();
+        pe.dwSize = size_of::<PROCESSENTRY32W>() as u32;
+        if win_ffi::Process32FirstW(snap, &mut pe) != 0 {
+            loop {
+                let name = win_ffi::from_wide_nul(&pe.szExeFile);
+                let name_lower = name.to_lowercase();
+                if !name.is_empty() {
+                    out.push(RawProcessInfo {
+                        pid: pe.th32ProcessID,
+                        name,
+                        name_lower,
+                    });
+                }
+                if win_ffi::Process32NextW(snap, &mut pe) == 0 {
+                    break;
+                }
+            }
+        }
+        win_ffi::CloseHandle(snap);
+    }
+    out
+}
+
+pub fn pid_exists(pid: u32) -> bool {
+    if pid <= 4 {
+        return false;
+    }
+    unsafe {
+        let h = win_ffi::OpenProcess(win_ffi::PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return false;
+        }
+        win_ffi::CloseHandle(h);
+        true
+    }
+}
+
+fn get_process_rss_mb(pid: u32) -> f64 {
+    unsafe {
+        let h = win_ffi::OpenProcess(
+            win_ffi::PROCESS_QUERY_LIMITED_INFORMATION | win_ffi::PROCESS_QUERY_INFORMATION,
+            0,
+            pid,
+        );
+        let h = if h.is_null() {
+            win_ffi::OpenProcess(win_ffi::PROCESS_QUERY_LIMITED_INFORMATION, 0, pid)
+        } else {
+            h
+        };
+        if h.is_null() {
+            return 0.0;
+        }
+        let mut pmc = PROCESS_MEMORY_COUNTERS {
+            cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+            ..Default::default()
+        };
+        let ok = win_ffi::GetProcessMemoryInfo(h, &mut pmc, pmc.cb);
+        win_ffi::CloseHandle(h);
+        if ok != 0 {
+            pmc.WorkingSetSize as f64 / (1024.0 * 1024.0)
+        } else {
+            0.0
+        }
+    }
+}
+
+fn get_process_exe_path(pid: u32) -> Option<String> {
+    unsafe {
+        let h = win_ffi::OpenProcess(win_ffi::PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return None;
+        }
+        let mut buf = vec![0u16; 1024];
+        let mut size = buf.len() as u32;
+        let ok = win_ffi::QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut size);
+        win_ffi::CloseHandle(h);
+        if ok != 0 && size > 0 {
+            let s = String::from_utf16_lossy(&buf[..size as usize]);
+            if Path::new(&s).exists() {
+                return Some(s);
+            }
+        }
+        None
+    }
+}
+
+pub fn get_grouped_processes() -> Vec<GroupedProcess> {
+    let own = win_ffi::current_pid();
+    let mut map: HashMap<String, GroupedProcess> = HashMap::new();
+    for p in list_processes() {
+        if p.pid == own || p.pid <= 4 || is_protected_system_proc(&p.name_lower) {
+            continue;
+        }
+        let mb = get_process_rss_mb(p.pid);
+        let entry = map.entry(p.name_lower.clone()).or_insert_with(|| GroupedProcess {
+            exe: p.name_lower,
+            display_name: p.name,
+            pids: Vec::new(),
+            ram_mb: 0.0,
+        });
+        entry.pids.push(p.pid);
+        entry.ram_mb += mb;
+    }
+    let mut out: Vec<GroupedProcess> = map
+        .into_values()
+        .map(|mut g| {
+            g.ram_mb = round1(g.ram_mb);
+            g
+        })
+        .collect();
+    out.sort_by(|a, b| b.ram_mb.partial_cmp(&a.ram_mb).unwrap_or(std::cmp::Ordering::Equal));
+    out
+}
+
+pub fn get_process_priority(pid: u32) -> Option<u32> {
+    unsafe {
+        let h = win_ffi::OpenProcess(win_ffi::PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return None;
+        }
+        let prio = win_ffi::GetPriorityClass(h);
+        win_ffi::CloseHandle(h);
+        if prio == 0 { None } else { Some(prio) }
+    }
+}
+
+pub fn set_process_priority(pid: u32, priority_class: u32) -> bool {
+    unsafe {
+        let h = win_ffi::OpenProcess(win_ffi::PROCESS_SET_INFORMATION, 0, pid);
+        if h.is_null() {
+            return false;
+        }
+        let ok = win_ffi::SetPriorityClass(h, priority_class) != 0;
+        win_ffi::CloseHandle(h);
+        ok
+    }
+}
+
+pub fn set_eco_qos(pid: u32, mode: &str) -> bool {
+    unsafe {
+        let h = win_ffi::OpenProcess(win_ffi::PROCESS_SET_INFORMATION, 0, pid);
+        if h.is_null() {
+            return false;
+        }
+        let (ctrl, state) = match mode {
+            "eco" => (
+                win_ffi::PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+                win_ffi::PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+            ),
+            "boost" => (win_ffi::PROCESS_POWER_THROTTLING_EXECUTION_SPEED, 0),
+            _ => (0, 0),
+        };
+        let info = PROCESS_POWER_THROTTLING_STATE {
+            Version: win_ffi::PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: ctrl,
+            StateMask: state,
+        };
+        let ok = win_ffi::SetProcessInformation(
+            h,
+            win_ffi::PROCESS_POWER_THROTTLING_INFORMATION_CLASS,
+            &info as *const _ as *const c_void,
+            size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+        ) != 0;
+        win_ffi::CloseHandle(h);
+        ok
+    }
+}
+
+pub fn suspend_process(pid: u32) -> bool {
+    if pid == win_ffi::current_pid() || pid <= 4 {
+        return false;
+    }
+    unsafe {
+        let h = win_ffi::OpenProcess(win_ffi::PROCESS_SUSPEND_RESUME, 0, pid);
+        if h.is_null() {
+            return false;
+        }
+        let st = win_ffi::NtSuspendProcess(h);
+        win_ffi::CloseHandle(h);
+        st == 0
+    }
+}
+
+pub fn resume_process(pid: u32) -> bool {
+    if pid == win_ffi::current_pid() || pid <= 4 {
+        return false;
+    }
+    unsafe {
+        let h = win_ffi::OpenProcess(win_ffi::PROCESS_SUSPEND_RESUME, 0, pid);
+        if h.is_null() {
+            return false;
+        }
+        let st = win_ffi::NtResumeProcess(h);
+        win_ffi::CloseHandle(h);
+        st == 0
+    }
+}
+
+pub fn trim_process_working_set(pid: u32) -> f64 {
+    if pid == win_ffi::current_pid() || pid <= 4 {
+        return 0.0;
+    }
+    let before = get_process_rss_mb(pid);
+    if before <= 0.0 {
+        return 0.0;
+    }
+    let ok = unsafe {
+        let h = win_ffi::OpenProcess(
+            win_ffi::PROCESS_SET_QUOTA | win_ffi::PROCESS_QUERY_LIMITED_INFORMATION,
+            0,
+            pid,
+        );
+        if h.is_null() {
+            return 0.0;
+        }
+        let res = win_ffi::EmptyWorkingSet(h) != 0;
+        win_ffi::CloseHandle(h);
+        res
+    };
+    if !ok {
+        return 0.0;
+    }
+    let after = get_process_rss_mb(pid);
+    (before - after).max(0.0)
+}
+
+pub fn list_power_plans() -> (Vec<PowerPlan>, String) {
+    let mut plans = Vec::new();
+    let mut active_guid = String::new();
+    let output = Command::new("powercfg")
+        .arg("/list")
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+    let Ok(out) = output else {
+        return (plans, active_guid);
+    };
+    let text = win_ffi::oem_bytes_to_string(&out.stdout);
+    for line in text.lines() {
+        if let Some(plan) = parse_power_plan_line(line) {
+            if plan.active {
+                active_guid = plan.guid.clone();
+            }
+            plans.push(plan);
+        }
+    }
+    (plans, active_guid)
+}
+
+fn parse_power_plan_line(line: &str) -> Option<PowerPlan> {
+    // Format: ... xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx  (Plan Name) *
+    let mut guid_start = None;
+    let bytes = line.as_bytes();
+    for i in 0..bytes.len().saturating_sub(35) {
+        let s = &bytes[i..i + 36];
+        if s[8] == b'-'
+            && s[13] == b'-'
+            && s[18] == b'-'
+            && s[23] == b'-'
+            && s.iter().enumerate().all(|(idx, &b)| {
+                matches!(idx, 8 | 13 | 18 | 23) || b.is_ascii_hexdigit()
+            })
+        {
+            guid_start = Some(i);
+            break;
+        }
+    }
+    let gs = guid_start?;
+    let guid = line[gs..gs + 36].to_lowercase();
+    let rest = &line[gs + 36..];
+    let lp = rest.find('(')?;
+    let rp = rest.rfind(')')?;
+    if rp <= lp {
+        return None;
+    }
+    let name = rest[lp + 1..rp].trim().to_string();
+    let active = rest[rp + 1..].contains('*');
+    Some(PowerPlan { guid, name, active })
+}
+
+pub fn set_power_plan(guid: &str) -> bool {
+    if guid.trim().is_empty() {
+        return false;
+    }
+    Command::new("powercfg")
+        .args(["/setactive", guid.trim()])
+        .creation_flags(CREATE_NO_WINDOW)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+pub fn dir_size_bytes(path: &Path) -> u64 {
+    if !path.exists() {
+        return 0;
+    }
+    let mut total = 0u64;
+    let Ok(rd) = fs::read_dir(path) else {
+        return 0;
+    };
+    for entry in rd.flatten() {
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if meta.is_file() {
+            total += meta.len();
+        } else if meta.is_dir() {
+            total += dir_size_bytes(&entry.path());
+        }
+    }
+    total
+}
+
+fn clean_directory(path: &Path, min_age_hours: f64) -> (u64, usize) {
+    if !path.exists() {
+        return (0, 0);
+    }
+    let cutoff = if min_age_hours > 0.0 {
+        SystemTime::now().checked_sub(Duration::from_secs_f64(min_age_hours * 3600.0))
+    } else {
+        None
+    };
+
+    let mut freed = 0u64;
+    let mut count = 0usize;
+    let Ok(rd) = fs::read_dir(path) else {
+        return (0, 0);
+    };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if meta.is_file() {
+            if let Some(cut) = cutoff {
+                if let Ok(modified) = meta.modified() {
+                    if modified > cut {
+                        continue;
+                    }
+                }
+            }
+            let sz = meta.len();
+            if fs::remove_file(&p).is_ok() {
+                freed += sz;
+                count += 1;
+            }
+        } else if meta.is_dir() {
+            let (f, c) = clean_directory(&p, min_age_hours);
+            freed += f;
+            count += c;
+            let _ = fs::remove_dir(&p);
+        }
+    }
+    (freed, count)
+}
+
+#[allow(dead_code)]
+pub fn get_temp_size_mb() -> f64 {
+    let dir = std::env::temp_dir();
+    round1(dir_size_bytes(&dir) as f64 / (1024.0 * 1024.0))
+}
+
+pub fn flush_dns_cache() -> Result<String, String> {
+    let out = Command::new("ipconfig")
+        .arg("/flushdns")
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("Не удалось запустить ipconfig: {}", e))?;
+    let text = win_ffi::oem_bytes_to_string(&out.stdout).trim().to_string();
+    if out.status.success() {
+        Ok(if text.is_empty() {
+            "Кэш сопоставителя DNS успешно очищен.".to_string()
+        } else {
+            text
+        })
+    } else {
+        let err = win_ffi::oem_bytes_to_string(&out.stderr).trim().to_string();
+        Err(if !err.is_empty() { err } else { text })
+    }
+}
+
+pub fn clean_temp_dir(min_age_hours: f64) -> (f64, usize) {
+    let dir = std::env::temp_dir();
+    let (bytes, files) = clean_directory(&dir, min_age_hours);
+    (round1(bytes as f64 / (1024.0 * 1024.0)), files)
+}
+
+fn query_recycle_bin() -> (f64, i64) {
+    let mut info = SHQUERYRBINFO {
+        cbSize: size_of::<SHQUERYRBINFO>() as u32,
+        i64Size: 0,
+        i64NumItems: 0,
+    };
+    let hr = unsafe { win_ffi::SHQueryRecycleBinW(ptr::null(), &mut info) };
+    if hr == 0 {
+        let mb = round1(info.i64Size.max(0) as f64 / (1024.0 * 1024.0));
+        (mb, info.i64NumItems.max(0))
+    } else {
+        (0.0, 0)
+    }
+}
+
+pub fn get_cache_targets() -> Vec<CacheTarget> {
+    let local_app = std::env::var("LOCALAPPDATA").unwrap_or_default();
+    let local = PathBuf::from(&local_app);
+    let temp = std::env::temp_dir();
+    let steam_html = local.join("Steam").join("htmlcache");
+    let amd_dx = local.join("AMD").join("DxCache");
+    let amd_dxc = local.join("AMD").join("DxcCache");
+    let dx_cache = local.join("D3DSCache");
+
+    let (rb_mb, rb_items) = query_recycle_bin();
+    let to_mb = |b: u64| round1(b as f64 / (1024.0 * 1024.0));
+
+    vec![
+        CacheTarget {
+            key: "temp".into(),
+            title: "Временные файлы (%TEMP%)".into(),
+            desc: "Системный и программный временный мусор".into(),
+            size_mb: to_mb(dir_size_bytes(&temp)),
+            paths: vec![temp.to_string_lossy().to_string()],
+        },
+        CacheTarget {
+            key: "steam_html".into(),
+            title: "Кэш браузера Steam (htmlcache)".into(),
+            desc: "Кэш картинок, магазина и оверлея Steam".into(),
+            size_mb: to_mb(dir_size_bytes(&steam_html)),
+            paths: vec![steam_html.to_string_lossy().to_string()],
+        },
+        CacheTarget {
+            key: "amd_shader".into(),
+            title: "Кэш шейдеров AMD (DxCache / DxcCache)".into(),
+            desc: "Старые скомпилированные шейдеры (пересоздаются в играх)".into(),
+            size_mb: to_mb(dir_size_bytes(&amd_dx) + dir_size_bytes(&amd_dxc)),
+            paths: vec![
+                amd_dx.to_string_lossy().to_string(),
+                amd_dxc.to_string_lossy().to_string(),
+            ],
+        },
+        CacheTarget {
+            key: "dx_shader".into(),
+            title: "Кэш DirectX (D3DSCache)".into(),
+            desc: "Временный кэш шейдеров Direct3D".into(),
+            size_mb: to_mb(dir_size_bytes(&dx_cache)),
+            paths: vec![dx_cache.to_string_lossy().to_string()],
+        },
+        CacheTarget {
+            key: "recycle_bin".into(),
+            title: "Корзина Windows".into(),
+            desc: format!("Удалённые файлы в корзине ({} шт.)", rb_items),
+            size_mb: rb_mb,
+            paths: Vec::new(),
+        },
+    ]
+}
+
+pub fn clean_selected_caches(keys: &[String]) -> (f64, usize) {
+    let targets: HashMap<String, CacheTarget> = get_cache_targets()
+        .into_iter()
+        .map(|t| (t.key.clone(), t))
+        .collect();
+    let mut total_mb = 0.0_f64;
+    let mut total_items = 0usize;
+
+    for k in keys {
+        let Some(t) = targets.get(k) else {
+            continue;
+        };
+        if k == "recycle_bin" {
+            let before = t.size_mb;
+            let hr = unsafe {
+                win_ffi::SHEmptyRecycleBinW(
+                    ptr::null_mut(),
+                    ptr::null(),
+                    win_ffi::SHERB_NOCONFIRMATION
+                        | win_ffi::SHERB_NOPROGRESSUI
+                        | win_ffi::SHERB_NOSOUND,
+                )
+            };
+            if hr == 0 && before > 0.0 {
+                total_mb += before;
+                total_items += 1;
+            }
+        } else {
+            for p in &t.paths {
+                let (bytes, cnt) = clean_directory(Path::new(p), 0.0);
+                total_mb += bytes as f64 / (1024.0 * 1024.0);
+                total_items += cnt;
+            }
+        }
+    }
+    (round1(total_mb), total_items)
+}
+
+pub fn measure_tcp_ping(host: &str, port: u16, timeout_ms: u64) -> Option<u32> {
+    let addr = (host, port).to_socket_addrs().ok()?.next()?;
+    let t0 = Instant::now();
+    let stream = TcpStream::connect_timeout(&addr, Duration::from_millis(timeout_ms)).ok()?;
+    let ms = t0.elapsed().as_secs_f64() * 1000.0;
+    drop(stream);
+    Some(ms.round() as u32)
+}
+
+pub fn get_atlas_ping(manual_target: &[serde_json::Value]) -> AtlasPingInfo {
+    if manual_target.len() >= 2 {
+        let host = manual_target[0].as_str().unwrap_or("").to_string();
+        let port = manual_target[1].as_u64().unwrap_or(443) as u16;
+        if !host.is_empty() {
+            return AtlasPingInfo {
+                running: true,
+                connected: true,
+                ping_ms: measure_tcp_ping(&host, port, 1500),
+                host,
+            };
+        }
+    }
+
+    let atlas_pids: HashSet<u32> = list_processes()
+        .into_iter()
+        .filter(|p| p.name_lower == "atlas-network.exe" || p.name_lower == "atlas.exe")
+        .map(|p| p.pid)
+        .collect();
+
+    if atlas_pids.is_empty() {
+        return AtlasPingInfo {
+            running: false,
+            connected: false,
+            host: String::new(),
+            ping_ms: None,
+        };
+    }
+
+    let mut endpoint: Option<(String, u16)> = None;
+    let mut fallback: Option<(String, u16)> = None;
+
+    for row in get_tcp_connections_v4() {
+        if row.dwState != win_ffi::MIB_TCP_STATE_ESTAB || !atlas_pids.contains(&row.dwOwningPid) {
+            continue;
+        }
+        let lip = std::net::Ipv4Addr::from(row.dwLocalAddr.to_ne_bytes());
+        let rip = std::net::Ipv4Addr::from(row.dwRemoteAddr.to_ne_bytes());
+        let rport = u16::from_be((row.dwRemotePort & 0xFFFF) as u16);
+        let lip_s = lip.to_string();
+        let rip_s = rip.to_string();
+        if rip.is_loopback() || (27000..=27100).contains(&rport) {
+            continue;
+        }
+        if lip_s.starts_with("172.") || lip_s.starts_with("10.") || rport == 8443 {
+            endpoint = Some((rip_s, rport));
+            break;
+        }
+        if fallback.is_none() && rport != 443 {
+            fallback = Some((rip_s, rport));
+        }
+    }
+
+    match endpoint.or(fallback) {
+        Some((host, port)) => AtlasPingInfo {
+            running: true,
+            connected: true,
+            ping_ms: measure_tcp_ping(&host, port, 1500),
+            host,
+        },
+        None => AtlasPingInfo {
+            running: true,
+            connected: false,
+            host: String::new(),
+            ping_ms: None,
+        },
+    }
+}
+
+fn get_tcp_connections_v4() -> Vec<MIB_TCPROW_OWNER_PID> {
+    let mut size: u32 = 0;
+    unsafe {
+        win_ffi::GetExtendedTcpTable(
+            ptr::null_mut(),
+            &mut size,
+            0,
+            win_ffi::AF_INET,
+            win_ffi::TCP_TABLE_OWNER_PID_ALL,
+            0,
+        );
+        if size < 4 {
+            return Vec::new();
+        }
+        let mut buf = vec![0u8; size as usize];
+        let ret = win_ffi::GetExtendedTcpTable(
+            buf.as_mut_ptr() as *mut c_void,
+            &mut size,
+            0,
+            win_ffi::AF_INET,
+            win_ffi::TCP_TABLE_OWNER_PID_ALL,
+            0,
+        );
+        if ret != 0 {
+            return Vec::new();
+        }
+        let count = u32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+        let row_size = size_of::<MIB_TCPROW_OWNER_PID>();
+        let mut out = Vec::with_capacity(count);
+        for i in 0..count {
+            let off = 4 + i * row_size;
+            if off + row_size > buf.len() {
+                break;
+            }
+            let row = ptr::read_unaligned(buf.as_ptr().add(off) as *const MIB_TCPROW_OWNER_PID);
+            out.push(row);
+        }
+        out
+    }
+}
+
+fn reg_read_string(subkey: &str, value_name: &str) -> Option<String> {
+    let sk = win_ffi::to_wide(subkey);
+    let vn = win_ffi::to_wide(value_name);
+    unsafe {
+        let mut key: HKEY = ptr::null_mut();
+        if win_ffi::RegOpenKeyExW(win_ffi::HKEY_CURRENT_USER, sk.as_ptr(), 0, win_ffi::KEY_READ, &mut key) != 0 {
+            return None;
+        }
+        let mut dtype: u32 = 0;
+        let mut data_len: u32 = 0;
+        let st = win_ffi::RegQueryValueExW(
+            key,
+            vn.as_ptr(),
+            ptr::null_mut(),
+            &mut dtype,
+            ptr::null_mut(),
+            &mut data_len,
+        );
+        if st != 0 || data_len == 0 {
+            win_ffi::RegCloseKey(key);
+            return None;
+        }
+        let mut buf = vec![0u8; data_len as usize];
+        let st2 = win_ffi::RegQueryValueExW(
+            key,
+            vn.as_ptr(),
+            ptr::null_mut(),
+            &mut dtype,
+            buf.as_mut_ptr(),
+            &mut data_len,
+        );
+        win_ffi::RegCloseKey(key);
+        if st2 != 0 {
+            return None;
+        }
+        let u16s: Vec<u16> = buf
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        Some(win_ffi::from_wide_nul(&u16s))
+    }
+}
+
+const AUTOSTART_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+const AUTOSTART_NAME: &str = "GamePriorityBoosterV2";
+
+pub fn is_autostart_enabled() -> bool {
+    reg_read_string(AUTOSTART_KEY, AUTOSTART_NAME).is_some()
+}
+
+pub fn set_autostart(enabled: bool) -> bool {
+    let sk = win_ffi::to_wide(AUTOSTART_KEY);
+    let vn = win_ffi::to_wide(AUTOSTART_NAME);
+    unsafe {
+        let mut key: HKEY = ptr::null_mut();
+        if win_ffi::RegOpenKeyExW(
+            win_ffi::HKEY_CURRENT_USER,
+            sk.as_ptr(),
+            0,
+            win_ffi::KEY_SET_VALUE,
+            &mut key,
+        ) != 0
+        {
+            return false;
+        }
+        let ok = if enabled {
+            let Ok(exe) = std::env::current_exe() else {
+                win_ffi::RegCloseKey(key);
+                return false;
+            };
+            let cmd = format!("\"{}\" --minimized", exe.to_string_lossy());
+            let w = win_ffi::to_wide(&cmd);
+            win_ffi::RegSetValueExW(
+                key,
+                vn.as_ptr(),
+                0,
+                win_ffi::REG_SZ,
+                w.as_ptr() as *const u8,
+                (w.len() * 2) as u32,
+            ) == 0
+        } else {
+            let st = win_ffi::RegDeleteValueW(key, vn.as_ptr());
+            st == 0 || st == 2 // ERROR_FILE_NOT_FOUND
+        };
+        win_ffi::RegCloseKey(key);
+        ok
+    }
+}
+
+pub fn get_steam_library_paths() -> Vec<PathBuf> {
+    let mut libs = Vec::new();
+    let Some(steam_path) = reg_read_string(r"Software\Valve\Steam", "SteamPath") else {
+        return libs;
+    };
+    let root = PathBuf::from(steam_path.replace('/', "\\"));
+    if root.exists() {
+        libs.push(root.clone());
+    }
+    let vdf = root.join("steamapps").join("libraryfolders.vdf");
+    if let Ok(txt) = fs::read_to_string(vdf) {
+        for line in txt.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("\"path\"") {
+                if let Some(q1) = rest.find('"') {
+                    let after = &rest[q1 + 1..];
+                    if let Some(q2) = after.rfind('"') {
+                        let raw = after[..q2].replace("\\\\", "\\");
+                        let p = PathBuf::from(raw);
+                        if p.exists() && !libs.contains(&p) {
+                            libs.push(p);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    libs
+}
+
+pub fn find_game_exe_paths(
+    target_exes: &[String],
+    known_paths: &HashMap<String, String>,
+) -> HashMap<String, String> {
+    let mut remaining: HashSet<String> = target_exes.iter().map(|s| s.to_lowercase()).collect();
+    let mut found: HashMap<String, String> = HashMap::new();
+
+    for (exe, path) in known_paths {
+        let el = exe.to_lowercase();
+        if remaining.contains(&el) && Path::new(path).exists() {
+            found.insert(el.clone(), path.clone());
+            remaining.remove(&el);
+        }
+    }
+    if remaining.is_empty() {
+        return found;
+    }
+
+    // 1. Running processes
+    for proc in list_processes() {
+        if remaining.contains(&proc.name_lower) {
+            if let Some(path) = get_process_exe_path(proc.pid) {
+                found.insert(proc.name_lower.clone(), path);
+                remaining.remove(&proc.name_lower);
+                if remaining.is_empty() {
+                    return found;
+                }
+            }
+        }
+    }
+
+    // 2. Epic Games manifests
+    let prog_data = std::env::var("PROGRAMDATA").unwrap_or_else(|_| r"C:\ProgramData".into());
+    let epic_dir = PathBuf::from(prog_data)
+        .join("Epic")
+        .join("EpicGamesLauncher")
+        .join("Data")
+        .join("Manifests");
+    if let Ok(rd) = fs::read_dir(epic_dir) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.extension().and_then(|e| e.to_str()) != Some("item") {
+                continue;
+            }
+            if let Ok(raw) = fs::read_to_string(&p) {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+                    let loc = v.get("InstallLocation").and_then(|x| x.as_str()).unwrap_or("");
+                    let lexe = v.get("LaunchExecutable").and_then(|x| x.as_str()).unwrap_or("");
+                    if !loc.is_empty() && !lexe.is_empty() {
+                        let full = Path::new(loc).join(lexe);
+                        if let Some(bn) = full.file_name().and_then(|n| n.to_str()) {
+                            let bl = bn.to_lowercase();
+                            if remaining.contains(&bl) && full.exists() {
+                                found.insert(bl.clone(), full.to_string_lossy().to_string());
+                                remaining.remove(&bl);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if remaining.is_empty() {
+        return found;
+    }
+
+    // 3. Steam libraries (depth <= 4 inside steamapps/common)
+    let skip_dirs: HashSet<&str> = [
+        "content", "assets", "textures", "audio", "sounds", "movies", "video",
+        "mods", "localization", "shader_cache", "shadercache", "pak", "paks",
+        "saves", "screenshots", "logs", "crashdumps", "__pycache__",
+    ]
+    .into_iter()
+    .collect();
+
+    fn walk_steam(
+        dir: &Path,
+        depth: usize,
+        remaining: &mut HashSet<String>,
+        found: &mut HashMap<String, String>,
+        skip: &HashSet<&str>,
+    ) {
+        if remaining.is_empty() || depth > 4 {
+            return;
+        }
+        let Ok(rd) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in rd.flatten() {
+            let p = entry.path();
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_file() {
+                if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                    let nl = name.to_lowercase();
+                    if remaining.contains(&nl) {
+                        found.insert(nl.clone(), p.to_string_lossy().to_string());
+                        remaining.remove(&nl);
+                        if remaining.is_empty() {
+                            return;
+                        }
+                    }
+                }
+            } else if ft.is_dir() && depth < 4 {
+                if let Some(dn) = p.file_name().and_then(|n| n.to_str()) {
+                    if !skip.contains(dn.to_lowercase().as_str()) {
+                        walk_steam(&p, depth + 1, remaining, found, skip);
+                    }
+                }
+            }
+        }
+    }
+
+    for lib in get_steam_library_paths() {
+        let common = lib.join("steamapps").join("common");
+        if common.exists() {
+            walk_steam(&common, 0, &mut remaining, &mut found, &skip_dirs);
+            if remaining.is_empty() {
+                break;
+            }
+        }
+    }
+
+    found
+}
+
+/// Извлекает иконку из .exe в PNG data URL (`data:image/png;base64,...`).
+pub fn extract_exe_icon_data_url(exe_path: &str) -> Option<String> {
+    if exe_path.is_empty() || !Path::new(exe_path).exists() {
+        return None;
+    }
+    let wide = win_ffi::to_wide(exe_path);
+    let dim: i32 = 32;
+
+    unsafe {
+        let mut large: HICON = ptr::null_mut();
+        let mut small: HICON = ptr::null_mut();
+        let count = win_ffi::ExtractIconExW(wide.as_ptr(), 0, &mut large, &mut small, 1);
+        if count == 0 {
+            return None;
+        }
+        let hicon = if !large.is_null() { large } else { small };
+        if hicon.is_null() {
+            return None;
+        }
+
+        let screen_dc: HDC = win_ffi::GetDC(ptr::null_mut());
+        let mem_dc: HDC = win_ffi::CreateCompatibleDC(screen_dc);
+        let hbmp: HBITMAP = win_ffi::CreateCompatibleBitmap(screen_dc, dim, dim);
+        let old = win_ffi::SelectObject(mem_dc, hbmp);
+
+        let mut bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: dim,
+                biHeight: -dim, // top-down
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: win_ffi::BI_RGB,
+                biSizeImage: 0,
+                biXPelsPerMeter: 0,
+                biYPelsPerMeter: 0,
+                biClrUsed: 0,
+                biClrImportant: 0,
+            },
+            bmiColors: [0],
+        };
+
+        let mut pixels = vec![0u8; (dim * dim * 4) as usize];
+        win_ffi::DrawIconEx(mem_dc, 0, 0, hicon, dim, dim, 0, ptr::null_mut(), win_ffi::DI_NORMAL);
+        win_ffi::GetDIBits(
+            mem_dc,
+            hbmp,
+            0,
+            dim as u32,
+            pixels.as_mut_ptr() as *mut c_void,
+            &mut bmi,
+            win_ffi::DIB_RGB_COLORS,
+        );
+
+        let has_alpha = pixels.chunks_exact(4).any(|p| p[3] != 0);
+        if !has_alpha {
+            let brush = win_ffi::CreateSolidBrush(0x0027_1E16); // #161e27 BGR
+            let rect = RECT {
+                left: 0,
+                top: 0,
+                right: dim,
+                bottom: dim,
+            };
+            win_ffi::FillRect(mem_dc, &rect, brush);
+            win_ffi::DeleteObject(brush);
+            win_ffi::DrawIconEx(mem_dc, 0, 0, hicon, dim, dim, 0, ptr::null_mut(), win_ffi::DI_NORMAL);
+            win_ffi::GetDIBits(
+                mem_dc,
+                hbmp,
+                0,
+                dim as u32,
+                pixels.as_mut_ptr() as *mut c_void,
+                &mut bmi,
+                win_ffi::DIB_RGB_COLORS,
+            );
+            for p in pixels.chunks_exact_mut(4) {
+                p[3] = 255;
+            }
+        }
+
+        // Convert BGRA -> RGBA
+        for p in pixels.chunks_exact_mut(4) {
+            p.swap(0, 2);
+        }
+
+        win_ffi::SelectObject(mem_dc, old);
+        win_ffi::DeleteObject(hbmp);
+        win_ffi::DeleteDC(mem_dc);
+        win_ffi::ReleaseDC(ptr::null_mut(), screen_dc);
+        if !large.is_null() {
+            win_ffi::DestroyIcon(large);
+        }
+        if !small.is_null() {
+            win_ffi::DestroyIcon(small);
+        }
+
+        let png = encode_png_rgba(dim as u32, dim as u32, &pixels);
+        Some(format!("data:image/png;base64,{}", base64_encode(&png)))
+    }
+}
+
+/// Чистый Rust PNG-энкодер (stored DEFLATE, ноль зависимостей).
+pub fn encode_png_rgba(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(rgba.len() + 128);
+    out.extend_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]);
+
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]); // 8-bit RGBA
+    write_png_chunk(&mut out, b"IHDR", &ihdr);
+
+    let stride = (width * 4) as usize;
+    let mut raw = Vec::with_capacity((stride + 1) * height as usize);
+    for y in 0..height as usize {
+        raw.push(0); // filter type None
+        let start = y * stride;
+        raw.extend_from_slice(&rgba[start..start + stride]);
+    }
+
+    let mut zlib = Vec::with_capacity(raw.len() + 64);
+    zlib.extend_from_slice(&[0x78, 0x01]);
+    let mut pos = 0usize;
+    while pos < raw.len() {
+        let end = (pos + 65535).min(raw.len());
+        let block = &raw[pos..end];
+        let is_final = if end == raw.len() { 1u8 } else { 0u8 };
+        zlib.push(is_final);
+        let len = block.len() as u16;
+        zlib.extend_from_slice(&len.to_le_bytes());
+        zlib.extend_from_slice(&(!len).to_le_bytes());
+        zlib.extend_from_slice(block);
+        pos = end;
+    }
+    zlib.extend_from_slice(&adler32(&raw).to_be_bytes());
+    write_png_chunk(&mut out, b"IDAT", &zlib);
+    write_png_chunk(&mut out, b"IEND", &[]);
+    out
+}
+
+fn write_png_chunk(out: &mut Vec<u8>, chunk_type: &[u8; 4], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(chunk_type);
+    out.extend_from_slice(data);
+    let mut crc_data = Vec::with_capacity(4 + data.len());
+    crc_data.extend_from_slice(chunk_type);
+    crc_data.extend_from_slice(data);
+    out.extend_from_slice(&crc32(&crc_data).to_be_bytes());
+}
+
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in data {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0xEDB8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    !crc
+}
+
+fn adler32(data: &[u8]) -> u32 {
+    let mut s1 = 1u32;
+    let mut s2 = 0u32;
+    for &b in data {
+        s1 = (s1 + b as u32) % 65521;
+        s2 = (s2 + s1) % 65521;
+    }
+    (s2 << 16) | s1
+}
+
+fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as usize;
+        let b1 = if chunk.len() > 1 { chunk[1] as usize } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as usize } else { 0 };
+        out.push(TABLE[b0 >> 2] as char);
+        out.push(TABLE[((b0 & 3) << 4) | (b1 >> 4)] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((b1 & 0x0F) << 2) | (b2 >> 6)] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[b2 & 0x3F] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+/// Генерирует динамическую 64x64 RGBA иконку для системного трея (без внешних шрифтов).
+pub fn render_tray_icon_rgba(free_gb: f64, used_pct: u32, game_active: bool) -> (Vec<u8>, u32, u32) {
+    let size: i32 = 64;
+    let mut rgba = vec![0u8; (size * size * 4) as usize];
+
+    let (bg, border, fg) = if game_active {
+        ([8u8, 52, 68, 255], [34, 211, 238, 255], [186, 246, 255, 255])
+    } else if used_pct >= 85 {
+        ([69, 20, 24, 255], [239, 68, 68, 255], [254, 202, 202, 255])
+    } else if used_pct >= 68 {
+        ([66, 46, 12, 255], [245, 158, 11, 255], [253, 230, 138, 255])
+    } else {
+        ([14, 48, 36, 255], [16, 185, 129, 255], [209, 250, 229, 255])
+    };
+
+    // Rounded rectangle SDF
+    let half = 29.0_f32;
+    let r = 13.0_f32;
+    let cx = 31.5_f32;
+    let cy = 31.5_f32;
+    for y in 0..size {
+        for x in 0..size {
+            let px = (x as f32 - cx).abs() - (half - r);
+            let py = (y as f32 - cy).abs() - (half - r);
+            let ox = px.max(0.0);
+            let oy = py.max(0.0);
+            let inside = px.max(py).min(0.0);
+            let dist = (ox * ox + oy * oy).sqrt() + inside - r;
+            let idx = ((y * size + x) * 4) as usize;
+            if dist <= -4.0 {
+                rgba[idx..idx + 4].copy_from_slice(&bg);
+            } else if dist <= 0.0 {
+                rgba[idx..idx + 4].copy_from_slice(&border);
+            }
+        }
+    }
+
+    let label = if game_active {
+        "GO".to_string()
+    } else if free_gb < 10.0 {
+        format!("{:.1}", free_gb)
+    } else {
+        format!("{:.0}G", free_gb)
+    };
+
+    let scale: i32 = if label.len() <= 2 { 4 } else { 3 };
+    let glyph_w = 5 * scale;
+    let spacing = scale;
+    let total_w = label
+        .chars()
+        .map(|c| if c == '.' { 2 * scale } else { glyph_w })
+        .sum::<i32>()
+        + spacing * (label.len().saturating_sub(1) as i32);
+    let total_h = 7 * scale;
+    let mut cur_x = (size - total_w) / 2;
+    let start_y = (size - total_h) / 2;
+
+    for ch in label.chars() {
+        let bits = glyph_5x7(ch);
+        let cw = if ch == '.' { 2 } else { 5 };
+        for (ry, row) in bits.iter().enumerate() {
+            for rx in 0..cw {
+                if (row >> (4 - rx)) & 1 != 0 {
+                    for sy in 0..scale {
+                        for sx in 0..scale {
+                            let x = cur_x + rx * scale + sx;
+                            let y = start_y + (ry as i32) * scale + sy;
+                            if (0..size).contains(&x) && (0..size).contains(&y) {
+                                let idx = ((y * size + x) * 4) as usize;
+                                rgba[idx..idx + 4].copy_from_slice(&fg);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        cur_x += cw * scale + spacing;
+    }
+
+    (rgba, size as u32, size as u32)
+}
+
+fn glyph_5x7(c: char) -> [u8; 7] {
+    match c {
+        '0' => [0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110],
+        '1' => [0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
+        '2' => [0b01110, 0b10001, 0b00001, 0b00110, 0b01000, 0b10000, 0b11111],
+        '3' => [0b11110, 0b00001, 0b00001, 0b01110, 0b00001, 0b00001, 0b11110],
+        '4' => [0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010],
+        '5' => [0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110],
+        '6' => [0b00110, 0b01000, 0b10000, 0b11110, 0b10001, 0b10001, 0b01110],
+        '7' => [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000],
+        '8' => [0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110],
+        '9' => [0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00010, 0b01100],
+        'G' => [0b01110, 0b10001, 0b10000, 0b10111, 0b10001, 0b10001, 0b01110],
+        'O' => [0b01110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
+        '.' => [0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b11000, 0b11000],
+        _ => [0; 7],
+    }
+}
+
+pub fn parse_hotkey(s: &str) -> Option<(u32, u32)> {
+    let mut mods = win_ffi::MOD_NOREPEAT;
+    let mut vk: Option<u32> = None;
+    for raw in s.split('+') {
+        let p = raw.trim().to_uppercase();
+        if p.is_empty() {
+            continue;
+        }
+        match p.as_str() {
+            "CTRL" | "CONTROL" => mods |= win_ffi::MOD_CONTROL,
+            "ALT" => mods |= win_ffi::MOD_ALT,
+            "SHIFT" => mods |= win_ffi::MOD_SHIFT,
+            "WIN" => mods |= win_ffi::MOD_WIN,
+            other if other.len() == 1 => {
+                let c = other.as_bytes()[0];
+                if c.is_ascii_uppercase() || c.is_ascii_digit() {
+                    vk = Some(c as u32);
+                }
+            }
+            other if other.starts_with('F') => {
+                if let Ok(n) = other[1..].parse::<u32>() {
+                    if (1..=12).contains(&n) {
+                        vk = Some(0x70 + (n - 1));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    vk.map(|k| (mods, k))
+}
+
+pub struct GlobalHotkeyHandle {
+    stop: Arc<AtomicBool>,
+    thread_id: Arc<AtomicU32>,
+}
+
+impl GlobalHotkeyHandle {
+    pub fn start<F>(hotkey: &str, callback: F) -> Option<Self>
+    where
+        F: Fn() + Send + 'static,
+    {
+        let (mods, vk) = parse_hotkey(hotkey)?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_id = Arc::new(AtomicU32::new(0));
+        let stop_c = stop.clone();
+        let tid_c = thread_id.clone();
+
+        thread::spawn(move || unsafe {
+            tid_c.store(win_ffi::GetCurrentThreadId(), Ordering::SeqCst);
+            if win_ffi::RegisterHotKey(ptr::null_mut(), 1, mods, vk) == 0 {
+                return;
+            }
+            let mut msg = MSG::default();
+            while !stop_c.load(Ordering::SeqCst) {
+                let ret = win_ffi::GetMessageW(&mut msg, ptr::null_mut(), 0, 0);
+                if ret <= 0 {
+                    break;
+                }
+                if msg.message == win_ffi::WM_HOTKEY && msg.wParam == 1 {
+                    callback();
+                }
+            }
+            win_ffi::UnregisterHotKey(ptr::null_mut(), 1);
+        });
+
+        Some(Self { stop, thread_id })
+    }
+
+    pub fn stop(&self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let tid = self.thread_id.load(Ordering::SeqCst);
+        if tid != 0 {
+            unsafe {
+                win_ffi::PostThreadMessageW(tid, win_ffi::WM_QUIT, 0, 0);
+            }
+        }
+    }
+}
+
+impl Drop for GlobalHotkeyHandle {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+// ─── Zapret & TG WS Proxy helpers ───────────────────────────────────────────
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolProcStatus {
+    pub running: bool,
+    pub pid: Option<u32>,
+    pub exe_name: String,
+    pub exe_path: String,
+    pub ram_mb: f64,
+    pub listening_ports: Vec<u16>,
+    pub service_status: String,
+    pub whitelisted: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolsStatus {
+    pub zapret: ToolProcStatus,
+    pub tgws: ToolProcStatus,
+    pub telegram_running: bool,
+    pub atlas: ToolProcStatus,
+    pub dns_widget: ToolProcStatus,
+    pub youtube_ping_ms: Option<u32>,
+    pub discord_ping_ms: Option<u32>,
+}
+
+fn find_first_matching_proc(
+    procs: &[RawProcessInfo],
+    tcp_rows: &[MIB_TCPROW_OWNER_PID],
+    matcher: impl Fn(&str) -> bool,
+    whitelist: &HashSet<String>,
+) -> ToolProcStatus {
+    let mut found: Option<&RawProcessInfo> = None;
+    let mut ram_total = 0.0_f64;
+    let mut pids = HashSet::new();
+
+    for p in procs {
+        if matcher(&p.name_lower) {
+            if found.is_none() {
+                found = Some(p);
+            }
+            pids.insert(p.pid);
+            ram_total += get_process_rss_mb(p.pid);
+        }
+    }
+
+    if let Some(first) = found {
+        let exe_path = get_process_exe_path(first.pid).unwrap_or_default();
+        let mut ports: Vec<u16> = tcp_rows
+            .iter()
+            .filter(|r| r.dwState == win_ffi::MIB_TCP_STATE_LISTEN && pids.contains(&r.dwOwningPid))
+            .map(|r| u16::from_be((r.dwLocalPort & 0xFFFF) as u16))
+            .collect();
+        ports.sort_unstable();
+        ports.dedup();
+        ToolProcStatus {
+            running: true,
+            pid: Some(first.pid),
+            exe_name: first.name.clone(),
+            exe_path,
+            ram_mb: round1(ram_total),
+            listening_ports: ports,
+            service_status: String::new(),
+            whitelisted: whitelist.contains(&first.name_lower),
+        }
+    } else {
+        ToolProcStatus {
+            running: false,
+            pid: None,
+            exe_name: String::new(),
+            exe_path: String::new(),
+            ram_mb: 0.0,
+            listening_ports: Vec::new(),
+            service_status: String::new(),
+            whitelisted: false,
+        }
+    }
+}
+
+fn query_windows_service_state(name: &str) -> String {
+    let Ok(out) = Command::new("sc")
+        .args(["query", name])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    else {
+        return String::new();
+    };
+    if !out.status.success() {
+        return String::new();
+    }
+    let text = win_ffi::oem_bytes_to_string(&out.stdout).to_uppercase();
+    if text.contains("RUNNING") {
+        "RUNNING".to_string()
+    } else if text.contains("STOPPED") {
+        "STOPPED".to_string()
+    } else if text.contains("PAUSED") {
+        "PAUSED".to_string()
+    } else {
+        String::new()
+    }
+}
+
+pub fn get_tools_status(whitelist_vec: &[String]) -> ToolsStatus {
+    let wl: HashSet<String> = whitelist_vec.iter().map(|s| s.to_lowercase()).collect();
+    let procs = list_processes();
+    let tcp_rows = get_tcp_connections_v4();
+
+    let mut zapret = find_first_matching_proc(
+        &procs,
+        &tcp_rows,
+        |n| n == "winws.exe" || n == "winws2.exe" || n.starts_with("zapret"),
+        &wl,
+    );
+    zapret.service_status = query_windows_service_state("zapret");
+    if !zapret.running && zapret.service_status == "RUNNING" {
+        zapret.running = true;
+        zapret.exe_name = "zapret (служба)".to_string();
+    }
+    if zapret.exe_name.is_empty() {
+        zapret.whitelisted = wl.contains("winws.exe") || wl.contains("winws2.exe");
+    }
+
+    let mut tgws = find_first_matching_proc(
+        &procs,
+        &tcp_rows,
+        |n| n.contains("tgwsproxy") || n.contains("tg-ws-proxy") || n.contains("tg_ws_proxy"),
+        &wl,
+    );
+    if tgws.exe_name.is_empty() {
+        tgws.whitelisted = wl.contains("tgwsproxy.exe");
+    }
+
+    let telegram_running = procs.iter().any(|p| p.name_lower == "telegram.exe");
+
+    let mut atlas = find_first_matching_proc(
+        &procs,
+        &tcp_rows,
+        |n| n == "atlas-network.exe" || n == "atlas.exe",
+        &wl,
+    );
+    if atlas.exe_name.is_empty() {
+        atlas.whitelisted = wl.contains("atlas-network.exe") || wl.contains("atlas.exe");
+    }
+
+    let mut dns_widget = find_first_matching_proc(
+        &procs,
+        &tcp_rows,
+        |n| n == "dnstraywidget.exe",
+        &wl,
+    );
+    if dns_widget.exe_name.is_empty() {
+        dns_widget.whitelisted = wl.contains("dnstraywidget.exe");
+    }
+
+    let yt_h = thread::spawn(|| measure_tcp_ping("www.youtube.com", 443, 1300));
+    let dc_h = thread::spawn(|| measure_tcp_ping("discord.com", 443, 1300));
+
+    ToolsStatus {
+        zapret,
+        tgws,
+        telegram_running,
+        atlas,
+        dns_widget,
+        youtube_ping_ms: yt_h.join().ok().flatten(),
+        discord_ping_ms: dc_h.join().ok().flatten(),
+    }
+}
+
+pub fn launch_external_tool(path_str: &str) -> Result<String, String> {
+    let trimmed = path_str.trim();
+    if trimmed.is_empty() {
+        return Err("Путь к файлу не задан".to_string());
+    }
+    let path = Path::new(trimmed);
+    if !path.exists() {
+        return Err(format!("Файл не найден: {}", trimmed));
+    }
+    let parent = path
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."));
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+
+    if ext == "bat" || ext == "cmd" || ext == "lnk" {
+        Command::new("cmd")
+            .args([
+                "/c",
+                "start",
+                "",
+                "/D",
+                &parent.to_string_lossy(),
+                &path.to_string_lossy(),
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map_err(|e| format!("Ошибка запуска: {}", e))?;
+        return Ok("Запущено".to_string());
+    }
+
+    match Command::new(path).current_dir(&parent).spawn() {
+        Ok(_) => Ok("Запущено".to_string()),
+        Err(e) if e.raw_os_error() == Some(740) => {
+            // Требуются права администратора — открываем через cmd start (покажет UAC)
+            Command::new("cmd")
+                .args([
+                    "/c",
+                    "start",
+                    "",
+                    "/D",
+                    &parent.to_string_lossy(),
+                    &path.to_string_lossy(),
+                ])
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn()
+                .map_err(|e2| format!("Ошибка запуска (UAC): {}", e2))?;
+            Ok("Запрос запуска с правами администратора".to_string())
+        }
+        Err(e) => Err(format!("Ошибка запуска: {}", e)),
+    }
+}
+
+pub fn stop_external_tool(tool: &str) -> Result<String, String> {
+    let mut stopped_any = false;
+    let mut last_err = String::new();
+
+    if tool == "zapret" {
+        if query_windows_service_state("zapret") == "RUNNING" {
+            let out = Command::new("sc")
+                .args(["stop", "zapret"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output();
+            if let Ok(o) = out {
+                if o.status.success() {
+                    stopped_any = true;
+                } else {
+                    last_err = win_ffi::oem_bytes_to_string(&o.stderr).trim().to_string();
+                }
+            }
+        }
+    }
+
+    let procs = list_processes();
+    let targets: Vec<u32> = procs
+        .into_iter()
+        .filter(|p| match tool {
+            "zapret" => {
+                p.name_lower == "winws.exe"
+                    || p.name_lower == "winws2.exe"
+                    || p.name_lower.starts_with("zapret")
+            }
+            "tgws" => {
+                p.name_lower.contains("tgwsproxy")
+                    || p.name_lower.contains("tg-ws-proxy")
+                    || p.name_lower.contains("tg_ws_proxy")
+            }
+            _ => false,
+        })
+        .map(|p| p.pid)
+        .collect();
+
+    for pid in targets {
+        let out = Command::new("taskkill")
+            .args(["/F", "/PID", &pid.to_string()])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+        match out {
+            Ok(o) if o.status.success() => stopped_any = true,
+            Ok(o) => {
+                let msg = win_ffi::oem_bytes_to_string(&o.stderr).trim().to_string();
+                if !msg.is_empty() {
+                    last_err = msg;
+                }
+            }
+            Err(e) => last_err = e.to_string(),
+        }
+    }
+
+    if stopped_any {
+        Ok("Остановлено".to_string())
+    } else if !last_err.is_empty() {
+        Err(format!("Не удалось остановить (возможно нужны права администратора): {}", last_err))
+    } else {
+        Ok("Процесс не запущен".to_string())
+    }
+}
+
+pub fn open_in_explorer(path_str: &str) -> Result<(), String> {
+    let p = Path::new(path_str.trim());
+    if !p.exists() {
+        return Err("Путь не найден".to_string());
+    }
+    if p.is_file() {
+        Command::new("explorer")
+            .arg(format!("/select,{}", p.to_string_lossy()))
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    } else {
+        Command::new("explorer")
+            .arg(p)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}

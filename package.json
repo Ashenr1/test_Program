@@ -1,0 +1,14 @@
+{
+  "name": "game-priority-booster-v2",
+  "version": "2.0.0",
+  "private": true,
+  "description": "Приоритет Играм v2 — Умный Игровой Режим и RAM Booster (Rust + Tauri 2)",
+  "scripts": {
+    "tauri": "tauri",
+    "dev": "tauri dev",
+    "build": "tauri build --no-bundle"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2"
+  }
+}

@@ -1,0 +1,570 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Приоритет Играм v2</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="bg-glow" id="bgGlow"></div>
+
+  <div class="app-shell">
+    <!-- Custom Frameless Titlebar -->
+    <header class="titlebar" data-tauri-drag-region>
+      <div class="titlebar-left" data-tauri-drag-region>
+        <div class="brand-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none">
+            <path d="M13 2L4.5 13.5H11L10 22L19.5 10.5H13L13 2Z" fill="url(#boltGrad)" />
+            <defs>
+              <linearGradient id="boltGrad" x1="4" y1="2" x2="20" y2="22" gradientUnits="userSpaceOnUse">
+                <stop stop-color="#38bdf8" />
+                <stop offset="1" stop-color="#10b981" />
+              </linearGradient>
+            </defs>
+          </svg>
+        </div>
+        <span class="brand-title" data-tauri-drag-region>Приоритет Играм</span>
+        <span class="version-pill">v2 · Rust</span>
+        <span class="mode-pill" id="titleModePill">
+          <span class="dot"></span>
+          <span id="titleModeText">Ожидание</span>
+        </span>
+      </div>
+
+      <div class="titlebar-controls">
+        <button class="win-btn" id="btnMin" title="Свернуть" aria-label="Свернуть">
+          <svg viewBox="0 0 12 12"><rect x="2" y="5.5" width="8" height="1.2" rx="0.6" fill="currentColor"/></svg>
+        </button>
+        <button class="win-btn" id="btnMax" title="Развернуть" aria-label="Развернуть">
+          <svg viewBox="0 0 12 12"><rect x="2.2" y="2.2" width="7.6" height="7.6" rx="1.2" stroke="currentColor" stroke-width="1.2" fill="none"/></svg>
+        </button>
+        <button class="win-btn win-btn-close" id="btnClose" title="Свернуть в трей (выгрузить UI из ОЗУ)" aria-label="Свернуть в трей">
+          <svg viewBox="0 0 12 12"><path d="M2.5 2.5L9.5 9.5M9.5 2.5L2.5 9.5" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>
+        </button>
+      </div>
+    </header>
+
+    <div class="workspace">
+      <!-- Sidebar -->
+      <aside class="sidebar">
+        <nav class="nav-list">
+          <button class="nav-item active" data-tab="dashboard">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="3" y="3" width="7" height="9" rx="2"/><rect x="14" y="3" width="7" height="5" rx="2"/>
+              <rect x="14" y="12" width="7" height="9" rx="2"/><rect x="3" y="16" width="7" height="5" rx="2"/>
+            </svg>
+            <span>Обзор</span>
+          </button>
+
+          <button class="nav-item" data-tab="games">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <line x1="6" y1="12" x2="10" y2="12"/><line x1="8" y1="10" x2="8" y2="14"/>
+              <circle cx="15.5" cy="11" r="0.8" fill="currentColor"/><circle cx="17.5" cy="13" r="0.8" fill="currentColor"/>
+              <path d="M17.3 5H6.7C4.1 5 2 7.2 2 10v4.3C2 17.4 4.3 19 6.2 19c1.5 0 2.6-.9 3.6-2h4.4c1 1.1 2.1 2 3.6 2 1.9 0 4.2-1.6 4.2-4.7V10c0-2.8-2.1-5-4.7-5Z"/>
+            </svg>
+            <span>Игры</span>
+            <span class="nav-badge" id="navGamesCount">0</span>
+          </button>
+
+          <button class="nav-item" data-tab="processes">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 2L2 7l10 5 10-5-10-5Z"/><path d="M2 17l10 5 10-5"/><path d="M2 12l10 5 10-5"/>
+            </svg>
+            <span>Процессы</span>
+          </button>
+
+          <button class="nav-item" data-tab="network">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="12" cy="12" r="9"/>
+              <path d="M3 12h18"/>
+              <path d="M12 3a14 14 0 0 1 0 18"/>
+              <path d="M12 3a14 14 0 0 0 0 18"/>
+            </svg>
+            <span>Сеть</span>
+          </button>
+
+          <button class="nav-item" data-tab="tools">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 2l8 4v6c0 5-3.4 9.7-8 10-4.6-.3-8-5-8-10V6l8-4z"/>
+              <path d="M9 12l2 2 4-4"/>
+            </svg>
+            <span>Запрет и ТГ</span>
+          </button>
+
+          <button class="nav-item" data-tab="caches">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M3 6h18"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/>
+            </svg>
+            <span>Очистка</span>
+          </button>
+
+          <button class="nav-item" data-tab="settings">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="12" cy="12" r="3"/>
+              <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.66.09 1.24.5 1.51 1.07V10a2 2 0 1 1 0 4h-.09c-.66.09-1.24.5-1.51 1Z"/>
+            </svg>
+            <span>Настройки</span>
+          </button>
+        </nav>
+
+        <div class="sidebar-footer">
+          <div class="hotkey-hint">
+            <span>Горячая клавиша</span>
+            <kbd id="sidebarHotkey">Ctrl+Alt+G</kbd>
+          </div>
+          <button class="sidebar-tray-btn" id="btnHideTray">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M19 12H5"/><path d="M12 19l-7-7 7-7"/>
+            </svg>
+            Свернуть в трей
+          </button>
+        </div>
+      </aside>
+
+      <!-- Main View Area -->
+      <main class="content">
+        <!-- TAB: DASHBOARD -->
+        <section class="tab-panel active" id="tab-dashboard">
+          <div class="hero-card" id="heroCard">
+            <div class="hero-left">
+              <div class="hero-eyebrow" id="heroEyebrow">АВТОДЕТЕКТ АКТИВЕН</div>
+              <h1 class="hero-title" id="heroTitle">Обычный режим ожидания</h1>
+              <p class="hero-sub" id="heroSub">Запустите игру из списка — приоритет и фоновые правила включатся автоматически.</p>
+              <div class="hero-chips" id="heroChips">
+                <span class="chip" id="chipRamHw">ОЗУ: —</span>
+                <span class="chip chip-muted" id="chipFreed">Сжато фона: —</span>
+                <span class="chip chip-muted" id="chipGamePrio" style="display:none">Приоритет: —</span>
+              </div>
+            </div>
+            <div class="hero-right">
+              <button class="btn-primary-hero" id="btnToggleMode">
+                <span class="btn-icon" id="btnToggleIcon">▶</span>
+                <span id="btnToggleLabel">Включить Игровой режим</span>
+              </button>
+              <div class="hero-quick-row">
+                <button class="btn-ghost" id="btnQuickTrim">Сжать RAM фона</button>
+                <button class="btn-ghost" id="btnQuickTemp">Очистить %TEMP%</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Telemetry Grid -->
+          <div class="telemetry-grid">
+            <div class="card ram-ring-card">
+              <div class="ring-wrap">
+                <svg class="ring-svg" viewBox="0 0 120 120">
+                  <circle class="ring-bg" cx="60" cy="60" r="50" />
+                  <circle class="ring-fg" id="ramRingFg" cx="60" cy="60" r="50" stroke-dasharray="314.16" stroke-dashoffset="314.16" />
+                </svg>
+                <div class="ring-center">
+                  <span class="ring-pct" id="ramPctText">0%</span>
+                  <span class="ring-lbl">ОЗУ</span>
+                </div>
+              </div>
+              <div class="ram-details">
+                <div class="stat-label">Оперативная память</div>
+                <div class="stat-big" id="ramUsedText">— / — ГБ</div>
+                <div class="stat-sub" id="ramFreeText">Свободно: — ГБ</div>
+              </div>
+            </div>
+
+            <div class="card metric-card">
+              <div class="metric-top">
+                <span class="metric-label">CPU</span>
+                <span class="metric-value" id="metricCpu">—</span>
+              </div>
+              <svg class="sparkline" id="sparkCpu" viewBox="0 0 180 44" preserveAspectRatio="none"></svg>
+              <div class="metric-foot">Общая загрузка процессора</div>
+            </div>
+
+            <div class="card metric-card">
+              <div class="metric-top">
+                <span class="metric-label">GPU 3D</span>
+                <span class="metric-value" id="metricGpu">—</span>
+              </div>
+              <svg class="sparkline" id="sparkGpu" viewBox="0 0 180 44" preserveAspectRatio="none"></svg>
+              <div class="metric-foot">Движок 3D (Windows PDH)</div>
+            </div>
+
+            <div class="card metric-card">
+              <div class="metric-top">
+                <span class="metric-label" id="metricPingLabel">Пинг</span>
+                <span class="metric-value" id="metricPing">—</span>
+              </div>
+              <svg class="sparkline" id="sparkPing" viewBox="0 0 180 44" preserveAspectRatio="none"></svg>
+              <div class="metric-foot" id="metricAtlasFoot">Atlas: выкл</div>
+            </div>
+          </div>
+
+          <!-- Lower Dashboard Split -->
+          <div class="dash-bottom">
+            <div class="card">
+              <div class="card-header">
+                <h3>Отслеживаемые игры</h3>
+                <button class="link-btn" data-goto="games">Все игры →</button>
+              </div>
+              <div class="mini-games-list" id="dashGamesList"></div>
+            </div>
+
+            <div class="card">
+              <div class="card-header">
+                <h3>Последние события</h3>
+                <button class="link-btn" data-goto="settings">Весь журнал →</button>
+              </div>
+              <div class="mini-log-list" id="dashLogList"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB: GAMES -->
+        <section class="tab-panel" id="tab-games">
+          <div class="section-head">
+            <div>
+              <h2>Игры (Автодетект)</h2>
+              <p>При запуске игры из списка Игровой режим включается сам, а после закрытия — всё откатывается назад.</p>
+            </div>
+            <div class="section-actions">
+              <button class="btn-secondary" id="btnAddGameFile">+ Выбрать .exe</button>
+              <button class="btn-accent" id="btnAddGameRunning">+ Из запущенных</button>
+            </div>
+          </div>
+          <div class="games-grid" id="gamesGrid"></div>
+        </section>
+
+        <!-- TAB: PROCESSES -->
+        <section class="tab-panel" id="tab-processes">
+          <div class="section-head">
+            <div>
+              <h2>Фоновые процессы</h2>
+              <p>Назначьте поведение для программ во время игры: Eco-режим, Пауза (Suspend) или Белый список.</p>
+            </div>
+            <div class="section-actions">
+              <button class="btn-secondary" id="btnRefreshProcs">↻ Обновить</button>
+            </div>
+          </div>
+
+          <div class="toolbar">
+            <div class="search-box">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.35-4.35"/></svg>
+              <input type="text" id="procSearch" placeholder="Поиск процесса (.exe)..." />
+            </div>
+            <div class="filter-pills" id="procFilters">
+              <button class="filter-pill active" data-filter="all">Все</button>
+              <button class="filter-pill" data-filter="ruled">С правилом</button>
+              <button class="filter-pill" data-filter="eco">Eco</button>
+              <button class="filter-pill" data-filter="suspend">Пауза</button>
+              <button class="filter-pill" data-filter="whitelist">Белый</button>
+            </div>
+          </div>
+
+          <div class="rule-legend">
+            <span class="legend-item"><i class="leg-dot eco"></i><b>Eco</b> — меньше CPU + EcoQoS + сжатие RAM</span>
+            <span class="legend-item"><i class="leg-dot suspend"></i><b>Пауза</b> — полная заморозка (0% CPU)</span>
+            <span class="legend-item"><i class="leg-dot whitelist"></i><b>Белый</b> — никогда не трогать</span>
+            <span class="legend-item"><i class="leg-dot none"></i><b>—</b> — обычно (снимается на лету)</span>
+          </div>
+
+          <div class="card table-card">
+            <div class="proc-list" id="procList"></div>
+          </div>
+        </section>
+
+        <!-- TAB: NETWORK -->
+        <section class="tab-panel" id="tab-network">
+          <div class="section-head">
+            <div>
+              <h2>Сеть и стабильность пинга</h2>
+              <p>Параллельный опрос DNS, игровых серверов и Atlas. Считает джиттер и потери пакетов в реальном времени.</p>
+            </div>
+            <div class="section-actions">
+              <button class="btn-secondary" id="btnFlushDns">Сбросить DNS-кэш</button>
+              <button class="btn-accent" id="btnProbeNow">↻ Проверить сейчас</button>
+            </div>
+          </div>
+
+          <div class="net-cards-grid" id="netCardsGrid"></div>
+
+          <div class="card net-chart-card">
+            <div class="card-header">
+              <h3>График стабильности (RTT, мс)</h3>
+              <div class="net-legend" id="netLegend"></div>
+            </div>
+            <svg class="net-chart-svg" id="netChartSvg" viewBox="0 0 760 200" preserveAspectRatio="none"></svg>
+          </div>
+
+          <div class="card net-add-card">
+            <div class="net-add-row">
+              <input type="text" id="netAddLabel" class="text-input" placeholder="Название (например, Dota EU East)" />
+              <input type="text" id="netAddHost" class="text-input" placeholder="IP или домен (например, 146.66.155.1)" />
+              <input type="number" id="netAddPort" class="text-input net-port-input" placeholder="443" min="1" max="65535" value="443" />
+              <button class="btn-secondary" id="btnAddNetTarget">+ Добавить</button>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB: ZAPRET & TG WS PROXY -->
+        <section class="tab-panel" id="tab-tools">
+          <div class="section-head">
+            <div>
+              <h2>Запрет и TG WS Proxy</h2>
+              <p>Мониторинг, быстрый запуск/перезапуск и защита от заморозки во время Игрового режима.</p>
+            </div>
+            <div class="section-actions">
+              <button class="btn-secondary" id="btnProtectAllTools">🛡 Всё в белый список</button>
+              <button class="btn-accent" id="btnRefreshTools">↻ Обновить</button>
+            </div>
+          </div>
+
+          <div class="tools-grid">
+            <!-- Zapret Card -->
+            <div class="card tool-card" id="cardZapret">
+              <div class="tool-head">
+                <div class="tool-brand">
+                  <div class="tool-icon zapret">Z</div>
+                  <div>
+                    <div class="tool-title">Zapret</div>
+                    <div class="tool-sub" id="zapretExeSub">winws.exe / служба zapret</div>
+                  </div>
+                </div>
+                <span class="status-tag idle" id="zapretStatusTag">Остановлен</span>
+              </div>
+
+              <div class="tool-metrics">
+                <div class="tool-kv"><span>PID</span><strong id="zapretPid">—</strong></div>
+                <div class="tool-kv"><span>ОЗУ</span><strong id="zapretRam">—</strong></div>
+                <div class="tool-kv"><span>Служба</span><strong id="zapretSvc">—</strong></div>
+                <div class="tool-kv"><span>Белый список</span><strong id="zapretWl">—</strong></div>
+              </div>
+
+              <div class="tool-pings">
+                <span class="chip chip-muted" id="toolPingYt">YouTube: —</span>
+                <span class="chip chip-muted" id="toolPingDc">Discord: —</span>
+              </div>
+
+              <div class="tool-path-row">
+                <input type="text" id="zapretPathInput" class="text-input tool-path-input" placeholder="Путь к .bat / winws.exe (подхватится сам при запуске)" />
+                <button class="btn-ghost" id="btnPickZapret" title="Выбрать файл Zapret">Обзор</button>
+                <button class="btn-ghost" id="btnOpenZapretDir" title="Открыть папку">📁</button>
+              </div>
+
+              <div class="tool-actions">
+                <button class="btn-accent" id="btnStartZapret">▶ Запустить</button>
+                <button class="btn-danger-ghost" id="btnStopZapret">⏹ Остановить</button>
+                <button class="btn-secondary" id="btnRestartZapret">↻ Рестарт</button>
+              </div>
+            </div>
+
+            <!-- TG WS Proxy Card -->
+            <div class="card tool-card" id="cardTgws">
+              <div class="tool-head">
+                <div class="tool-brand">
+                  <div class="tool-icon tgws">T</div>
+                  <div>
+                    <div class="tool-title">TG WS Proxy</div>
+                    <div class="tool-sub" id="tgwsExeSub">tgwsproxy.exe</div>
+                  </div>
+                </div>
+                <span class="status-tag idle" id="tgwsStatusTag">Остановлен</span>
+              </div>
+
+              <div class="tool-metrics">
+                <div class="tool-kv"><span>PID</span><strong id="tgwsPid">—</strong></div>
+                <div class="tool-kv"><span>ОЗУ</span><strong id="tgwsRam">—</strong></div>
+                <div class="tool-kv"><span>Порт</span><strong id="tgwsPorts">—</strong></div>
+                <div class="tool-kv"><span>Белый список</span><strong id="tgwsWl">—</strong></div>
+              </div>
+
+              <div class="tool-pings">
+                <span class="chip chip-muted" id="toolTelegramState">Telegram: проверка...</span>
+                <span class="chip chip-muted" id="toolTgwsLoop">Локальный прокси: —</span>
+              </div>
+
+              <div class="tool-path-row">
+                <input type="text" id="tgwsPathInput" class="text-input tool-path-input" placeholder="Путь к tgwsproxy.exe (подхватится сам при запуске)" />
+                <button class="btn-ghost" id="btnPickTgws" title="Выбрать файл TG WS Proxy">Обзор</button>
+                <button class="btn-ghost" id="btnOpenTgwsDir" title="Открыть папку">📁</button>
+              </div>
+
+              <div class="tool-actions">
+                <button class="btn-accent" id="btnStartTgws">▶ Запустить</button>
+                <button class="btn-danger-ghost" id="btnStopTgws">⏹ Остановить</button>
+                <button class="btn-secondary" id="btnRestartTgws">↻ Рестарт</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h3>Защита сетевой связки в Игровом режиме</h3>
+              <span class="muted-small">Эти процессы не сжимаются и не ставятся на паузу во время игры</span>
+            </div>
+            <div class="chain-grid" id="toolsChainGrid"></div>
+          </div>
+        </section>
+
+        <!-- TAB: CACHES -->
+        <section class="tab-panel" id="tab-caches">
+          <div class="section-head">
+            <div>
+              <h2>Умная очистка кэшей</h2>
+              <p>Безопасная очистка временных файлов, кэша браузера Steam, шейдеров AMD/DirectX и Корзины.</p>
+            </div>
+            <div class="section-actions">
+              <button class="btn-secondary" id="btnRescanCaches">↻ Пересчитать</button>
+            </div>
+          </div>
+
+          <div class="caches-list" id="cachesList"></div>
+
+          <div class="cache-footer-bar">
+            <div class="cache-total-info">
+              <span>Выбрано для очистки:</span>
+              <strong id="cacheTotalText">0.0 МБ</strong>
+            </div>
+            <button class="btn-accent" id="btnCleanCaches">Очистить выбранное</button>
+          </div>
+        </section>
+
+        <!-- TAB: SETTINGS & LOGS -->
+        <section class="tab-panel" id="tab-settings">
+          <div class="section-head">
+            <div>
+              <h2>Настройки и Журнал</h2>
+              <p>Конфигурация сохраняется в <code>config.json</code> рядом с программой и совместима с версией v1.</p>
+            </div>
+          </div>
+
+          <div class="settings-grid">
+            <div class="card settings-card">
+              <h3>Параметры работы</h3>
+
+              <div class="setting-row">
+                <div>
+                  <div class="setting-title">Автодетект игр</div>
+                  <div class="setting-desc">Автоматически включать режим при запуске игр из списка</div>
+                </div>
+                <label class="switch">
+                  <input type="checkbox" id="optAutoDetect" />
+                  <span class="slider"></span>
+                </label>
+              </div>
+
+              <div class="setting-row">
+                <div>
+                  <div class="setting-title">Сжимать RAM фона при старте</div>
+                  <div class="setting-desc">Разовый EmptyWorkingSet для фоновых приложений (не трогает игру)</div>
+                </div>
+                <label class="switch">
+                  <input type="checkbox" id="optTrimRam" />
+                  <span class="slider"></span>
+                </label>
+              </div>
+
+              <div class="setting-row">
+                <div>
+                  <div class="setting-title">Очищать старый %TEMP% (&gt;24ч)</div>
+                  <div class="setting-desc">Автоматически удалять устаревший мусор при входе в игру</div>
+                </div>
+                <label class="switch">
+                  <input type="checkbox" id="optCleanTemp" />
+                  <span class="slider"></span>
+                </label>
+              </div>
+
+              <div class="setting-row">
+                <div>
+                  <div class="setting-title">Уведомления Windows</div>
+                  <div class="setting-desc">Показывать всплывающие уведомления о смене режима</div>
+                </div>
+                <label class="switch">
+                  <input type="checkbox" id="optNotify" />
+                  <span class="slider"></span>
+                </label>
+              </div>
+
+              <div class="setting-row">
+                <div>
+                  <div class="setting-title">Автозапуск с Windows</div>
+                  <div class="setting-desc">Тихий запуск сразу в системный трей при входе в систему</div>
+                </div>
+                <label class="switch">
+                  <input type="checkbox" id="optAutostart" />
+                  <span class="slider"></span>
+                </label>
+              </div>
+
+              <div class="setting-field">
+                <label for="optPowerPlan">Схема питания на время игры</label>
+                <select id="optPowerPlan" class="select-input"></select>
+              </div>
+
+              <div class="setting-field">
+                <label for="optHotkey">Глобальная горячая клавиша</label>
+                <div class="hotkey-edit-row">
+                  <input type="text" id="optHotkey" class="text-input" placeholder="Ctrl+Alt+G" />
+                  <button class="btn-secondary" id="btnSaveHotkey">Применить</button>
+                </div>
+              </div>
+
+              <div class="settings-danger-row">
+                <button class="btn-danger-ghost" id="btnQuitApp">Полностью выйти из программы</button>
+              </div>
+            </div>
+
+            <div class="card log-card">
+              <div class="card-header">
+                <h3>Журнал событий</h3>
+                <span class="muted-small" id="logCountLabel">0 записей</span>
+              </div>
+              <div class="log-console" id="logConsole"></div>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <!-- Process Picker Modal -->
+  <div class="modal-backdrop" id="pickerModal">
+    <div class="modal-dialog">
+      <div class="modal-head">
+        <h3>Выберите процесс игры</h3>
+        <button class="win-btn" id="btnCloseModal">
+          <svg viewBox="0 0 12 12"><path d="M2.5 2.5L9.5 9.5M9.5 2.5L2.5 9.5" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>
+        </button>
+      </div>
+      <div class="search-box modal-search">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.35-4.35"/></svg>
+        <input type="text" id="pickerSearch" placeholder="Найти процесс (.exe)..." />
+      </div>
+      <div class="picker-list" id="pickerList"></div>
+    </div>
+  </div>
+
+  <!-- Warning Confirm Modal -->
+  <div class="modal-backdrop" id="warningModal">
+    <div class="modal-dialog warning-dialog">
+      <div class="modal-head">
+        <div class="warn-head-title">
+          <span class="warn-badge">!</span>
+          <h3 id="warnTitle">Потенциально опасное правило</h3>
+        </div>
+        <button class="win-btn" id="btnCloseWarn">
+          <svg viewBox="0 0 12 12"><path d="M2.5 2.5L9.5 9.5M9.5 2.5L2.5 9.5" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>
+        </button>
+      </div>
+      <p class="warn-body" id="warnBody"></p>
+      <div class="warn-actions">
+        <button class="btn-secondary" id="btnWarnCancel">Отмена</button>
+        <button class="btn-warn-confirm" id="btnWarnConfirm">Всё равно применить</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast Container -->
+  <div class="toast-container" id="toastContainer"></div>
+
+  <script src="app.js"></script>
+</body>
+</html>
