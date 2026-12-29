@@ -65,6 +65,10 @@ pub const MOD_WIN: UINT = 0x0008;
 pub const MOD_NOREPEAT: UINT = 0x4000;
 pub const WM_HOTKEY: UINT = 0x0312;
 pub const WM_QUIT: UINT = 0x0012;
+pub const PM_NOREMOVE: UINT = 0x0000;
+
+// File attributes
+pub const FILE_ATTRIBUTE_REPARSE_POINT: DWORD = 0x0400;
 
 // Recycle bin
 pub const SHERB_NOCONFIRMATION: DWORD = 0x0000_0001;
@@ -330,6 +334,14 @@ extern "system" {
         lpKernelTime: *mut FILETIME,
         lpUserTime: *mut FILETIME,
     ) -> BOOL;
+    pub fn GetProcessTimes(
+        hProcess: HANDLE,
+        lpCreationTime: *mut FILETIME,
+        lpExitTime: *mut FILETIME,
+        lpKernelTime: *mut FILETIME,
+        lpUserTime: *mut FILETIME,
+    ) -> BOOL;
+    pub fn GetTickCount64() -> u64;
     pub fn GetLocalTime(lpSystemTime: *mut SYSTEMTIME);
     pub fn GetCurrentThreadId() -> DWORD;
     pub fn GetCurrentProcessId() -> DWORD;
@@ -384,6 +396,13 @@ extern "system" {
     pub fn RegisterHotKey(hWnd: HWND, id: i32, fsModifiers: UINT, vk: UINT) -> BOOL;
     pub fn UnregisterHotKey(hWnd: HWND, id: i32) -> BOOL;
     pub fn GetMessageW(lpMsg: *mut MSG, hWnd: HWND, wMsgFilterMin: UINT, wMsgFilterMax: UINT) -> BOOL;
+    pub fn PeekMessageW(
+        lpMsg: *mut MSG,
+        hWnd: HWND,
+        wMsgFilterMin: UINT,
+        wMsgFilterMax: UINT,
+        wRemoveMsg: UINT,
+    ) -> BOOL;
     pub fn PostThreadMessageW(idThread: DWORD, Msg: UINT, wParam: WPARAM, lParam: LPARAM) -> BOOL;
     pub fn DestroyIcon(hIcon: HICON) -> BOOL;
     pub fn GetDC(hWnd: HWND) -> HDC;
@@ -572,6 +591,15 @@ pub fn local_time_hms() -> String {
     let mut st = SYSTEMTIME::default();
     unsafe { GetLocalTime(&mut st) };
     format!("{:02}:{:02}:{:02}", st.wHour, st.wMinute, st.wSecond)
+}
+
+pub fn local_datetime_full() -> String {
+    let mut st = SYSTEMTIME::default();
+    unsafe { GetLocalTime(&mut st) };
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+        st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond
+    )
 }
 
 pub struct SingleInstanceGuard {

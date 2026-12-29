@@ -1,6 +1,6 @@
 #define MyAppName "Приоритет Играм v2"
 #define MyAppShortName "GamePriorityBooster"
-#define MyAppVersion "2.0.0"
+#define MyAppVersion "2.0.1"
 #define MyAppPublisher "Ashenr1"
 #define MyAppExeName "Приоритет Играм v2.exe"
 #define MyAppURL "https://github.com/Ashenr1/test_Program"

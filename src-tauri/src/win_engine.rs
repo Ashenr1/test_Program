@@ -22,14 +22,16 @@ use std::ffi::c_void;
 use std::fs;
 use std::mem::{size_of, zeroed};
 use std::net::{TcpStream, ToSocketAddrs};
+use std::os::windows::fs::MetadataExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -325,73 +327,125 @@ pub fn get_cpu_percent() -> u32 {
     ((busy as f64 / total as f64) * 100.0).round().clamp(0.0, 100.0) as u32
 }
 
-pub fn get_gpu_3d_percent() -> Option<u32> {
-    let wildcard = win_ffi::to_wide(r"\GPU Engine(*engtype_3D)\Utilization Percentage");
-    unsafe {
-        let mut needed: u32 = 0;
-        win_ffi::PdhExpandWildCardPathW(ptr::null(), wildcard.as_ptr(), ptr::null_mut(), &mut needed, 0);
-        if needed < 2 {
-            return None;
-        }
-        let mut buf = vec![0u16; needed as usize];
-        let st = win_ffi::PdhExpandWildCardPathW(
-            ptr::null(),
-            wildcard.as_ptr(),
-            buf.as_mut_ptr(),
-            &mut needed,
-            0,
-        );
-        if st != 0 {
-            return None;
-        }
+struct GpuPdhState {
+    query: PDH_HQUERY,
+    counters: Vec<PDH_HCOUNTER>,
+    built_at: Instant,
+    primed: bool,
+}
 
-        let mut query: PDH_HQUERY = ptr::null_mut();
-        if win_ffi::PdhOpenQueryW(ptr::null(), 0, &mut query) != 0 || query.is_null() {
-            return None;
-        }
+unsafe impl Send for GpuPdhState {}
 
-        let mut counters: Vec<PDH_HCOUNTER> = Vec::new();
-        let mut start = 0usize;
-        while start < buf.len() && buf[start] != 0 {
-            let end = buf[start..]
-                .iter()
-                .position(|&c| c == 0)
-                .map(|p| start + p)
-                .unwrap_or(buf.len());
-            if end > start {
-                let mut path = buf[start..end].to_vec();
-                path.push(0);
-                let mut counter: PDH_HCOUNTER = ptr::null_mut();
-                if win_ffi::PdhAddEnglishCounterW(query, path.as_ptr(), 0, &mut counter) == 0
-                    && !counter.is_null()
-                {
-                    counters.push(counter);
-                }
+impl Drop for GpuPdhState {
+    fn drop(&mut self) {
+        if !self.query.is_null() {
+            unsafe {
+                win_ffi::PdhCloseQuery(self.query);
             }
-            start = end + 1;
+        }
+    }
+}
+
+unsafe fn build_gpu_pdh_state() -> Option<GpuPdhState> {
+    let wildcard = win_ffi::to_wide(r"\GPU Engine(*engtype_3D)\Utilization Percentage");
+    let mut needed: u32 = 0;
+    win_ffi::PdhExpandWildCardPathW(ptr::null(), wildcard.as_ptr(), ptr::null_mut(), &mut needed, 0);
+    if needed < 2 {
+        return None;
+    }
+    let mut buf = vec![0u16; needed as usize];
+    let st = win_ffi::PdhExpandWildCardPathW(
+        ptr::null(),
+        wildcard.as_ptr(),
+        buf.as_mut_ptr(),
+        &mut needed,
+        0,
+    );
+    if st != 0 {
+        return None;
+    }
+
+    let mut query: PDH_HQUERY = ptr::null_mut();
+    if win_ffi::PdhOpenQueryW(ptr::null(), 0, &mut query) != 0 || query.is_null() {
+        return None;
+    }
+
+    let mut counters: Vec<PDH_HCOUNTER> = Vec::new();
+    let mut start = 0usize;
+    while start < buf.len() && buf[start] != 0 {
+        let end = buf[start..]
+            .iter()
+            .position(|&c| c == 0)
+            .map(|p| start + p)
+            .unwrap_or(buf.len());
+        if end > start {
+            let mut path = buf[start..end].to_vec();
+            path.push(0);
+            let mut counter: PDH_HCOUNTER = ptr::null_mut();
+            if win_ffi::PdhAddEnglishCounterW(query, path.as_ptr(), 0, &mut counter) == 0
+                && !counter.is_null()
+            {
+                counters.push(counter);
+            }
+        }
+        start = end + 1;
+    }
+
+    if counters.is_empty() {
+        win_ffi::PdhCloseQuery(query);
+        return None;
+    }
+
+    win_ffi::PdhCollectQueryData(query);
+    Some(GpuPdhState {
+        query,
+        counters,
+        built_at: Instant::now(),
+        primed: false,
+    })
+}
+
+pub fn get_gpu_3d_percent() -> Option<u32> {
+    static STATE: Mutex<Option<GpuPdhState>> = Mutex::new(None);
+    let mut guard = STATE.lock().unwrap();
+
+    unsafe {
+        let needs_rebuild = match guard.as_ref() {
+            None => true,
+            Some(s) => s.built_at.elapsed() >= Duration::from_secs(30),
+        };
+        if needs_rebuild {
+            *guard = build_gpu_pdh_state();
+        }
+        let st = guard.as_mut()?;
+
+        if !st.primed {
+            thread::sleep(Duration::from_millis(120));
+            st.primed = true;
         }
 
-        if counters.is_empty() {
-            win_ffi::PdhCloseQuery(query);
+        if win_ffi::PdhCollectQueryData(st.query) != 0 {
+            *guard = None;
             return None;
         }
-
-        win_ffi::PdhCollectQueryData(query);
-        thread::sleep(Duration::from_millis(140));
-        win_ffi::PdhCollectQueryData(query);
 
         let mut total = 0.0_f64;
-        for c in counters {
+        let mut valid = 0usize;
+        for &c in &st.counters {
             let mut ctype: u32 = 0;
             let mut val: PDH_FMT_COUNTERVALUE = zeroed();
             if win_ffi::PdhGetFormattedCounterValue(c, win_ffi::PDH_FMT_DOUBLE, &mut ctype, &mut val) == 0 {
                 let d = val.value.doubleValue;
-                if d.is_finite() && d > 0.0 {
+                if d.is_finite() && d >= 0.0 {
                     total += d;
+                    valid += 1;
                 }
             }
         }
-        win_ffi::PdhCloseQuery(query);
+        if valid == 0 {
+            *guard = None;
+            return None;
+        }
         Some(total.round().clamp(0.0, 100.0) as u32)
     }
 }
@@ -438,6 +492,38 @@ pub fn pid_exists(pid: u32) -> bool {
         win_ffi::CloseHandle(h);
         true
     }
+}
+
+pub fn get_process_creation_time(pid: u32) -> Option<u64> {
+    if pid <= 4 {
+        return None;
+    }
+    unsafe {
+        let h = win_ffi::OpenProcess(win_ffi::PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return None;
+        }
+        let mut create = FILETIME::default();
+        let mut exit = FILETIME::default();
+        let mut kernel = FILETIME::default();
+        let mut user = FILETIME::default();
+        let ok = win_ffi::GetProcessTimes(h, &mut create, &mut exit, &mut kernel, &mut user);
+        win_ffi::CloseHandle(h);
+        if ok != 0 {
+            Some(create.to_u64())
+        } else {
+            None
+        }
+    }
+}
+
+pub fn approx_boot_epoch_sec() -> u64 {
+    let now_sec = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let uptime_sec = unsafe { win_ffi::GetTickCount64() } / 1000;
+    now_sec.saturating_sub(uptime_sec)
 }
 
 fn get_process_rss_mb(pid: u32) -> f64 {
@@ -694,8 +780,18 @@ pub fn set_power_plan(guid: &str) -> bool {
         .unwrap_or(false)
 }
 
+fn is_reparse_or_symlink(path: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return true;
+    };
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    (meta.file_attributes() & win_ffi::FILE_ATTRIBUTE_REPARSE_POINT) != 0
+}
+
 pub fn dir_size_bytes(path: &Path) -> u64 {
-    if !path.exists() {
+    if !path.exists() || is_reparse_or_symlink(path) {
         return 0;
     }
     let mut total = 0u64;
@@ -703,20 +799,29 @@ pub fn dir_size_bytes(path: &Path) -> u64 {
         return 0;
     };
     for entry in rd.flatten() {
-        let Ok(meta) = entry.metadata() else {
+        let p = entry.path();
+        let Ok(ft) = entry.file_type() else {
             continue;
         };
-        if meta.is_file() {
-            total += meta.len();
-        } else if meta.is_dir() {
-            total += dir_size_bytes(&entry.path());
+        if ft.is_symlink() {
+            continue;
+        }
+        if let Ok(meta) = fs::symlink_metadata(&p) {
+            if (meta.file_attributes() & win_ffi::FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                continue;
+            }
+            if ft.is_file() {
+                total += meta.len();
+            } else if ft.is_dir() {
+                total += dir_size_bytes(&p);
+            }
         }
     }
     total
 }
 
 fn clean_directory(path: &Path, min_age_hours: f64) -> (u64, usize) {
-    if !path.exists() {
+    if !path.exists() || is_reparse_or_symlink(path) {
         return (0, 0);
     }
     let cutoff = if min_age_hours > 0.0 {
@@ -732,10 +837,19 @@ fn clean_directory(path: &Path, min_age_hours: f64) -> (u64, usize) {
     };
     for entry in rd.flatten() {
         let p = entry.path();
-        let Ok(meta) = entry.metadata() else {
+        let Ok(ft) = entry.file_type() else {
             continue;
         };
-        if meta.is_file() {
+        if ft.is_symlink() {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if (meta.file_attributes() & win_ffi::FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            continue;
+        }
+        if ft.is_file() {
             if let Some(cut) = cutoff {
                 if let Ok(modified) = meta.modified() {
                     if modified > cut {
@@ -748,7 +862,7 @@ fn clean_directory(path: &Path, min_age_hours: f64) -> (u64, usize) {
                 freed += sz;
                 count += 1;
             }
-        } else if meta.is_dir() {
+        } else if ft.is_dir() {
             let (f, c) = clean_directory(&p, min_age_hours);
             freed += f;
             count += c;
@@ -1060,6 +1174,7 @@ fn reg_read_string(subkey: &str, value_name: &str) -> Option<String> {
 
 const AUTOSTART_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const AUTOSTART_NAME: &str = "GamePriorityBoosterV2";
+const AUTOSTART_NAME_LEGACY_V1: &str = "GamePriorityBooster";
 const AUTOSTART_TASK_NAME: &str = "GamePriorityBoosterV2";
 
 static AUTOSTART_CACHE: Mutex<Option<(bool, Instant)>> = Mutex::new(None);
@@ -1156,6 +1271,7 @@ fn run_schtasks(args: &[&str]) -> bool {
 fn delete_legacy_run_autostart() {
     let sk = win_ffi::to_wide(AUTOSTART_KEY);
     let vn = win_ffi::to_wide(AUTOSTART_NAME);
+    let vn_v1 = win_ffi::to_wide(AUTOSTART_NAME_LEGACY_V1);
     unsafe {
         let mut key: HKEY = ptr::null_mut();
         if win_ffi::RegOpenKeyExW(
@@ -1167,6 +1283,7 @@ fn delete_legacy_run_autostart() {
         ) == 0
         {
             let _ = win_ffi::RegDeleteValueW(key, vn.as_ptr());
+            let _ = win_ffi::RegDeleteValueW(key, vn_v1.as_ptr());
             win_ffi::RegCloseKey(key);
         }
     }
@@ -1234,19 +1351,35 @@ fn write_utf16le_bom(path: &Path, text: &str) -> std::io::Result<()> {
     fs::write(path, bytes)
 }
 
-pub fn is_autostart_enabled() -> bool {
+pub fn is_autostart_enabled_cached() -> bool {
     if let Ok(guard) = AUTOSTART_CACHE.lock() {
         if let Some((val, ts)) = *guard {
-            if ts.elapsed() < Duration::from_secs(10) {
+            if ts.elapsed() < Duration::from_secs(60) {
                 return val;
             }
+            return val;
         }
     }
+    false
+}
+
+pub fn refresh_autostart_cache() -> bool {
     let val = schtasks_query_exists() || reg_read_string(AUTOSTART_KEY, AUTOSTART_NAME).is_some();
     if let Ok(mut guard) = AUTOSTART_CACHE.lock() {
         *guard = Some((val, Instant::now()));
     }
     val
+}
+
+pub fn is_autostart_enabled() -> bool {
+    if let Ok(guard) = AUTOSTART_CACHE.lock() {
+        if let Some((val, ts)) = *guard {
+            if ts.elapsed() < Duration::from_secs(60) {
+                return val;
+            }
+        }
+    }
+    refresh_autostart_cache()
 }
 
 pub fn set_autostart(enabled: bool) -> bool {
@@ -1774,22 +1907,42 @@ pub struct GlobalHotkeyHandle {
 }
 
 impl GlobalHotkeyHandle {
-    pub fn start<F>(hotkey: &str, callback: F) -> Option<Self>
+    pub fn start<F, E>(hotkey: &str, callback: F, on_error: E) -> Option<Self>
     where
         F: Fn() + Send + 'static,
+        E: Fn(String) + Send + 'static,
     {
-        let (mods, vk) = parse_hotkey(hotkey)?;
+        let (mods, vk) = match parse_hotkey(hotkey) {
+            Some(pair) => pair,
+            None => {
+                on_error(format!("Некорректный формат горячей клавиши: {}", hotkey));
+                return None;
+            }
+        };
         let stop = Arc::new(AtomicBool::new(false));
         let thread_id = Arc::new(AtomicU32::new(0));
         let stop_c = stop.clone();
         let tid_c = thread_id.clone();
+        let hk_name = hotkey.to_string();
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<bool>(1);
 
         thread::spawn(move || unsafe {
+            let mut msg = MSG::default();
+            // Force creation of the thread message queue before signaling ready
+            win_ffi::PeekMessageW(&mut msg, ptr::null_mut(), 0, 0, win_ffi::PM_NOREMOVE);
             tid_c.store(win_ffi::GetCurrentThreadId(), Ordering::SeqCst);
+
             if win_ffi::RegisterHotKey(ptr::null_mut(), 1, mods, vk) == 0 {
+                let err = win_ffi::GetLastError();
+                let _ = ready_tx.send(false);
+                on_error(format!(
+                    "Не удалось зарегистрировать хоткей '{}' (возможно, занят другой программой; код {})",
+                    hk_name, err
+                ));
                 return;
             }
-            let mut msg = MSG::default();
+            let _ = ready_tx.send(true);
+
             while !stop_c.load(Ordering::SeqCst) {
                 let ret = win_ffi::GetMessageW(&mut msg, ptr::null_mut(), 0, 0);
                 if ret <= 0 {
@@ -1802,7 +1955,13 @@ impl GlobalHotkeyHandle {
             win_ffi::UnregisterHotKey(ptr::null_mut(), 1);
         });
 
-        Some(Self { stop, thread_id })
+        // Wait briefly for message queue + RegisterHotKey result so stop() cannot race
+        let ok = ready_rx.recv_timeout(Duration::from_millis(500)).unwrap_or(false);
+        if ok {
+            Some(Self { stop, thread_id })
+        } else {
+            None
+        }
     }
 
     pub fn stop(&self) {
@@ -2162,7 +2321,9 @@ pub fn stop_external_tool(tool: &str) -> Result<String, String> {
                 if o.status.success() {
                     stopped_any = true;
                 } else {
-                    last_err = win_ffi::oem_bytes_to_string(&o.stderr).trim().to_string();
+                    let stdout_msg = win_ffi::oem_bytes_to_string(&o.stdout).trim().to_string();
+                    let stderr_msg = win_ffi::oem_bytes_to_string(&o.stderr).trim().to_string();
+                    last_err = if !stderr_msg.is_empty() { stderr_msg } else { stdout_msg };
                 }
             }
         }

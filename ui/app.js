@@ -318,7 +318,10 @@
         const item = cfg.games.find((x) => x.exe.toLowerCase() === exe);
         if (item) {
           item.priority_mode = sel.value;
-          saveCfg(cfg, `Приоритет для ${item.name} обновлён`);
+          const extra = sel.value === "high"
+            ? " (осторожно: при 100% CPU может давать задержки ввода)"
+            : "";
+          saveCfg(cfg, `Приоритет для ${item.name} обновлён${extra}`);
         }
       });
     });
@@ -1091,14 +1094,23 @@
     });
 
     // Warning modal
-    $("btnCloseWarn").addEventListener("click", closeWarningModal);
-    $("btnWarnCancel").addEventListener("click", closeWarningModal);
+    let cancelWarnAction = null;
+    const origCloseWarn = closeWarningModal;
+    const closeWarnWithCancel = () => {
+      const cfn = cancelWarnAction;
+      cancelWarnAction = null;
+      origCloseWarn();
+      if (cfn) cfn();
+    };
+    $("btnCloseWarn").addEventListener("click", closeWarnWithCancel);
+    $("btnWarnCancel").addEventListener("click", closeWarnWithCancel);
     $("warningModal").addEventListener("click", (e) => {
-      if (e.target === $("warningModal")) closeWarningModal();
+      if (e.target === $("warningModal")) closeWarnWithCancel();
     });
     $("btnWarnConfirm").addEventListener("click", () => {
+      cancelWarnAction = null;
       const fn = pendingWarnAction;
-      closeWarningModal();
+      origCloseWarn();
       if (fn) fn();
     });
 
@@ -1234,8 +1246,46 @@
       cfg.power_plan_on_game = $("optPowerPlan").value || "";
       saveCfg(cfg);
     };
+    const RISKY_TOGGLE_WARNINGS = {
+      optSuspendAmd: {
+        title: "Заморозка AMDRSServ (оверлей AMD)",
+        body: "Процесс <strong>amdrsserv.exe</strong> обслуживает оверлей и глобальные хоткеи AMD Radeon. Заморозка может вызвать залипание оверлея или проблемы при возврате из игры.",
+      },
+      optPauseWsearch: {
+        title: "Остановка службы Windows Search",
+        body: "Временная остановка <strong>WSearch</strong> принудительно завершает индексаторы Windows. На некоторых системах это может замедлять меню «Пуск» или давать фризы при переключении режима.",
+      },
+      optPauseGamingSvcs: {
+        title: "Остановка Gaming Services",
+        body: "Остановка <strong>GamingServices</strong> безопасна только для Steam/Epic и может сломать запуск игр Microsoft Store / Game Pass / Xbox.",
+      },
+    };
     ["optAutoDetect", "optTrimRam", "optCleanTemp", "optNotify", "optAutoHideOnGame", "optPurgeStandby", "optPauseWsearch", "optSuspendAmd", "optSuspendSearch", "optSuspendStore", "optPauseGamingSvcs", "optPowerPlan"].forEach((id) => {
-      $(id).addEventListener("change", saveToggles);
+      $(id).addEventListener("change", (ev) => {
+        const warn = RISKY_TOGGLE_WARNINGS[id];
+        if (warn && ev.target.checked) {
+          cancelWarnAction = () => {
+            ev.target.checked = false;
+          };
+          openWarningModal(warn.title, warn.body, saveToggles);
+          return;
+        }
+        saveToggles();
+      });
+    });
+    $("btnSafeModeReset").addEventListener("click", () => {
+      const cfg = structuredClone(snapshot.config);
+      cfg.power_plan_on_game = "";
+      cfg.pause_wsearch_on_game = false;
+      cfg.pause_gamingservices_on_game = false;
+      cfg.suspend_amdrsserv_on_game = false;
+      cfg.suspend_searchhost_on_game = false;
+      cfg.suspend_winstore_on_game = false;
+      cfg.games = (cfg.games || []).map((g) => ({
+        ...g,
+        priority_mode: g.priority_mode === "high" ? "above_normal" : g.priority_mode,
+      }));
+      saveCfg(cfg, "Сброшено в безопасный режим (без заморозки служб/AMD и смены питания)");
     });
     $("optAutostart").addEventListener("change", async () => {
       const ok = await invoke("set_autostart", { enabled: $("optAutostart").checked });

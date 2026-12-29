@@ -1,7 +1,10 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-use std::fs;
-use std::path::PathBuf;
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+const MAX_LOG_BYTES: u64 = 512 * 1024; // 512 KB
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GameEntry {
@@ -255,8 +258,22 @@ impl Default for AppConfig {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SuspendedProcessEntry {
+    pub pid: u32,
+    #[serde(default)]
+    pub exe: String,
+    #[serde(default)]
+    pub create_time: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct RecoveryState {
+    #[serde(default)]
+    pub boot_epoch_sec: u64,
+    #[serde(default)]
+    pub suspended_entries: Vec<SuspendedProcessEntry>,
+    /// Legacy field kept only for backward-compatible deserialization (never blindly resumed).
     #[serde(default)]
     pub suspended_pids: Vec<u32>,
     #[serde(default)]
@@ -294,6 +311,71 @@ pub fn config_path() -> PathBuf {
 
 pub fn recovery_path() -> PathBuf {
     base_dir().join("recovery_state.json")
+}
+
+pub fn log_path() -> PathBuf {
+    base_dir().join("app.log")
+}
+
+fn log_old_path() -> PathBuf {
+    base_dir().join("app.log.old")
+}
+
+fn atomic_write_string(path: &Path, content: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let tmp_name = format!(
+        "{}.tmp",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("data")
+    );
+    let tmp_path = path.with_file_name(tmp_name);
+    {
+        let mut f = File::create(&tmp_path).map_err(|e| e.to_string())?;
+        f.write_all(content.as_bytes()).map_err(|e| e.to_string())?;
+        let _ = f.sync_all();
+    }
+    if let Err(e) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(path);
+        fs::rename(&tmp_path, path).map_err(|_| {
+            let _ = fs::remove_file(&tmp_path);
+            e.to_string()
+        })?;
+    }
+    Ok(())
+}
+
+pub fn append_log_line(line: &str) {
+    let path = log_path();
+    if let Ok(meta) = fs::metadata(&path) {
+        if meta.len() >= MAX_LOG_BYTES {
+            let old = log_old_path();
+            let _ = fs::remove_file(&old);
+            let _ = fs::rename(&path, &old);
+        }
+    }
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = writeln!(f, "{}", line);
+    }
+}
+
+pub fn load_recent_logs(max_lines: usize) -> Vec<String> {
+    let path = log_path();
+    let Ok(content) = fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    let mut lines: Vec<String> = content
+        .lines()
+        .map(|l| l.trim_end().to_string())
+        .filter(|l| !l.is_empty())
+        .collect();
+    if lines.len() > max_lines {
+        lines = lines.split_off(lines.len() - max_lines);
+    }
+    lines.reverse(); // newest first
+    lines
 }
 
 pub fn normalize_config(mut cfg: AppConfig) -> AppConfig {
@@ -409,17 +491,24 @@ pub fn load_config() -> AppConfig {
 pub fn save_config(cfg: &AppConfig) -> Result<(), String> {
     let path = config_path();
     let json = serde_json::to_string_pretty(cfg).map_err(|e| e.to_string())?;
-    fs::write(path, json).map_err(|e| e.to_string())
+    atomic_write_string(&path, &json)
 }
 
-pub fn save_recovery_state(suspended_pids: &[u32], prev_power_guid: &str, stopped_services: &[String]) {
+pub fn save_recovery_state(
+    boot_epoch_sec: u64,
+    suspended_entries: &[SuspendedProcessEntry],
+    prev_power_guid: &str,
+    stopped_services: &[String],
+) {
     let state = RecoveryState {
-        suspended_pids: suspended_pids.to_vec(),
+        boot_epoch_sec,
+        suspended_entries: suspended_entries.to_vec(),
+        suspended_pids: Vec::new(),
         prev_power_guid: prev_power_guid.to_string(),
         stopped_services: stopped_services.to_vec(),
     };
     if let Ok(json) = serde_json::to_string_pretty(&state) {
-        let _ = fs::write(recovery_path(), json);
+        let _ = atomic_write_string(&recovery_path(), &json);
     }
 }
 

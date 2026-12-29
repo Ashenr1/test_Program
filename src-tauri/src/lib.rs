@@ -178,17 +178,34 @@ fn bind_hotkey(app: AppHandle, state: &AppState, hotkey: &str) {
         old.stop();
     }
     let handle = app.clone();
-    *slot = GlobalHotkeyHandle::start(hotkey, move || {
-        let st = handle.state::<AppState>();
-        st.controller.toggle_game_mode();
-    });
+    let handle_err = app.clone();
+    *slot = GlobalHotkeyHandle::start(
+        hotkey,
+        move || {
+            let st = handle.state::<AppState>();
+            st.controller.toggle_game_mode();
+        },
+        move |err_msg| {
+            let st = handle_err.state::<AppState>();
+            st.controller.log_message(&err_msg);
+            let _ = handle_err
+                .notification()
+                .builder()
+                .title("Ошибка горячей клавиши")
+                .body(err_msg)
+                .show();
+        },
+    );
 }
 
 // ─── Tauri IPC Commands ──────────────────────────────────────────────────────
 
 #[tauri::command]
-fn get_snapshot(state: State<'_, AppState>) -> AppSnapshot {
-    state.controller.snapshot()
+async fn get_snapshot(state: State<'_, AppState>) -> Result<AppSnapshot, String> {
+    let ctrl = state.controller.clone();
+    tauri::async_runtime::spawn_blocking(move || ctrl.snapshot())
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -227,8 +244,11 @@ async fn get_telemetry(state: State<'_, AppState>) -> Result<TelemetryPayload, S
 }
 
 #[tauri::command]
-fn toggle_game_mode(state: State<'_, AppState>) {
-    state.controller.toggle_game_mode();
+async fn toggle_game_mode(state: State<'_, AppState>) -> Result<(), String> {
+    let ctrl = state.controller.clone();
+    tauri::async_runtime::spawn_blocking(move || ctrl.toggle_game_mode())
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -463,13 +483,24 @@ fn list_power_plans() -> PowerPlansResponse {
 }
 
 #[tauri::command]
-fn save_config(app: AppHandle, state: State<'_, AppState>, cfg: AppConfig) -> AppSnapshot {
-    let old_hk = state.controller.get_config().hotkey;
-    let saved = state.controller.reload_config(cfg);
-    if saved.hotkey != old_hk {
-        bind_hotkey(app, &state, &saved.hotkey);
+async fn save_config(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    cfg: AppConfig,
+) -> Result<AppSnapshot, String> {
+    let ctrl = state.controller.clone();
+    let old_hk = ctrl.get_config().hotkey;
+    let saved_hk = cfg.hotkey.clone();
+    let snap = tauri::async_runtime::spawn_blocking(move || {
+        let _ = ctrl.reload_config(cfg);
+        ctrl.snapshot()
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    if saved_hk.trim() != old_hk && !saved_hk.trim().is_empty() {
+        bind_hotkey(app, &state, &snap.config.hotkey);
     }
-    state.controller.snapshot()
+    Ok(snap)
 }
 
 #[tauri::command]
@@ -681,17 +712,27 @@ pub fn run() {
                 })
                 .build(app)?;
 
-            // Start hotkey & watchdog
+            // Start hotkey & watchdog & warm autostart cache in background
+            thread::spawn(|| {
+                we::refresh_autostart_cache();
+            });
             let hk = controller.get_config().hotkey;
             bind_hotkey(handle.clone(), &handle.state::<AppState>(), &hk);
             controller.start_watchdog();
 
-            // Periodic tray refresher (lightweight — only RAM stats)
+            // Periodic tray & autostart cache refresher
             let h_tick = handle.clone();
-            thread::spawn(move || loop {
-                thread::sleep(Duration::from_millis(2500));
-                let st = h_tick.state::<AppState>();
-                update_tray(&h_tick, &st);
+            thread::spawn(move || {
+                let mut ticks: u32 = 0;
+                loop {
+                    thread::sleep(Duration::from_millis(2500));
+                    ticks = ticks.wrapping_add(1);
+                    if ticks % 24 == 0 {
+                        we::refresh_autostart_cache();
+                    }
+                    let st = h_tick.state::<AppState>();
+                    update_tray(&h_tick, &st);
+                }
             });
 
             // Open window on launch unless --minimized is passed
@@ -704,11 +745,27 @@ pub fn run() {
         })
         .build(tauri::generate_context!())
         .expect("Ошибка сборки Приоритет Играм v2")
-        .run(|_app, event| {
-            if let tauri::RunEvent::ExitRequested { api, code, .. } = event {
+        .run(|app, event| match event {
+            tauri::RunEvent::ExitRequested { api, code, .. } => {
                 if code.is_none() {
                     api.prevent_exit();
+                } else {
+                    let st = app.state::<AppState>();
+                    st.controller.stop();
+                    let hk = st.hotkey.lock().unwrap().take();
+                    if let Some(hk) = hk {
+                        hk.stop();
+                    }
                 }
             }
+            tauri::RunEvent::Exit => {
+                let st = app.state::<AppState>();
+                st.controller.stop();
+                let hk = st.hotkey.lock().unwrap().take();
+                if let Some(hk) = hk {
+                    hk.stop();
+                }
+            }
+            _ => {}
         });
 }
