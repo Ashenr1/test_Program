@@ -137,6 +137,20 @@ pub struct AppConfig {
     pub power_plan_on_game: String,
     #[serde(default = "default_true")]
     pub show_notifications: bool,
+    #[serde(default = "default_true")]
+    pub auto_hide_on_game: bool,
+    #[serde(default)]
+    pub purge_standby_on_game: bool,
+    #[serde(default)]
+    pub pause_wsearch_on_game: bool,
+    #[serde(default)]
+    pub suspend_amdrsserv_on_game: bool,
+    #[serde(default)]
+    pub suspend_searchhost_on_game: bool,
+    #[serde(default)]
+    pub suspend_winstore_on_game: bool,
+    #[serde(default)]
+    pub pause_gamingservices_on_game: bool,
     #[serde(default = "default_ping_target")]
     pub ping_target: Vec<serde_json::Value>,
     #[serde(default)]
@@ -224,6 +238,13 @@ impl Default for AppConfig {
             temp_min_age_hours: 24.0,
             power_plan_on_game: String::new(),
             show_notifications: true,
+            auto_hide_on_game: true,
+            purge_standby_on_game: false,
+            pause_wsearch_on_game: false,
+            suspend_amdrsserv_on_game: false,
+            suspend_searchhost_on_game: false,
+            suspend_winstore_on_game: false,
+            pause_gamingservices_on_game: false,
             ping_target: default_ping_target(),
             atlas_target: Vec::new(),
             network_targets: default_network_targets(),
@@ -240,6 +261,8 @@ pub struct RecoveryState {
     pub suspended_pids: Vec<u32>,
     #[serde(default)]
     pub prev_power_guid: String,
+    #[serde(default)]
+    pub stopped_services: Vec<String>,
 }
 
 pub fn base_dir() -> PathBuf {
@@ -389,10 +412,11 @@ pub fn save_config(cfg: &AppConfig) -> Result<(), String> {
     fs::write(path, json).map_err(|e| e.to_string())
 }
 
-pub fn save_recovery_state(suspended_pids: &[u32], prev_power_guid: &str) {
+pub fn save_recovery_state(suspended_pids: &[u32], prev_power_guid: &str, stopped_services: &[String]) {
     let state = RecoveryState {
         suspended_pids: suspended_pids.to_vec(),
         prev_power_guid: prev_power_guid.to_string(),
+        stopped_services: stopped_services.to_vec(),
     };
     if let Ok(json) = serde_json::to_string_pretty(&state) {
         let _ = fs::write(recovery_path(), json);

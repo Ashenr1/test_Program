@@ -88,8 +88,36 @@ pub const MIB_TCP_STATE_ESTAB: DWORD = 5;
 // Code pages
 pub const CP_OEMCP: UINT = 1;
 
+// Token / privilege / NT memory list
+pub const TOKEN_ADJUST_PRIVILEGES: DWORD = 0x0020;
+pub const TOKEN_QUERY: DWORD = 0x0008;
+pub const SE_PRIVILEGE_ENABLED: DWORD = 0x0000_0002;
+pub const SYSTEM_MEMORY_LIST_INFORMATION: i32 = 80;
+pub const MEMORY_PURGE_STANDBY_LIST: u32 = 4;
+
 // SMBIOS signature 'RSMB'
 pub const RSMB_PROVIDER: DWORD = 0x5253_4D42;
+
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+pub struct LUID {
+    pub LowPart: DWORD,
+    pub HighPart: LONG,
+}
+
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+pub struct LUID_AND_ATTRIBUTES {
+    pub Luid: LUID,
+    pub Attributes: DWORD,
+}
+
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+pub struct TOKEN_PRIVILEGES {
+    pub PrivilegeCount: DWORD,
+    pub Privileges: [LUID_AND_ATTRIBUTES; 1],
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -276,6 +304,7 @@ extern "system" {
     pub fn GetLocalTime(lpSystemTime: *mut SYSTEMTIME);
     pub fn GetCurrentThreadId() -> DWORD;
     pub fn GetCurrentProcessId() -> DWORD;
+    pub fn GetCurrentProcess() -> HANDLE;
     pub fn CreateMutexW(
         lpMutexAttributes: *const c_void,
         bInitialOwner: BOOL,
@@ -302,6 +331,11 @@ extern "system" {
 extern "system" {
     pub fn NtSuspendProcess(ProcessHandle: HANDLE) -> LONG;
     pub fn NtResumeProcess(ProcessHandle: HANDLE) -> LONG;
+    pub fn NtSetSystemInformation(
+        SystemInformationClass: i32,
+        SystemInformation: *mut c_void,
+        SystemInformationLength: u32,
+    ) -> LONG;
 }
 
 #[link(name = "psapi")]
@@ -396,6 +430,24 @@ extern "system" {
     ) -> LSTATUS;
     pub fn RegDeleteValueW(hKey: HKEY, lpValueName: *const u16) -> LSTATUS;
     pub fn RegCloseKey(hKey: HKEY) -> LSTATUS;
+    pub fn OpenProcessToken(
+        ProcessHandle: HANDLE,
+        DesiredAccess: DWORD,
+        TokenHandle: *mut HANDLE,
+    ) -> BOOL;
+    pub fn LookupPrivilegeValueW(
+        lpSystemName: *const u16,
+        lpName: *const u16,
+        lpLuid: *mut LUID,
+    ) -> BOOL;
+    pub fn AdjustTokenPrivileges(
+        TokenHandle: HANDLE,
+        DisableAllPrivileges: BOOL,
+        NewState: *const TOKEN_PRIVILEGES,
+        BufferLength: DWORD,
+        PreviousState: *mut TOKEN_PRIVILEGES,
+        ReturnLength: *mut DWORD,
+    ) -> BOOL;
 }
 
 #[link(name = "pdh")]

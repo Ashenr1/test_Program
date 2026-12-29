@@ -246,6 +246,13 @@
     $("optTrimRam").checked = Boolean(config.trim_background_ram_on_enter);
     $("optCleanTemp").checked = Boolean(config.clean_temp_on_enter);
     $("optNotify").checked = Boolean(config.show_notifications);
+    $("optAutoHideOnGame").checked = config.auto_hide_on_game !== false;
+    $("optPurgeStandby").checked = Boolean(config.purge_standby_on_game);
+    $("optPauseWsearch").checked = Boolean(config.pause_wsearch_on_game);
+    $("optSuspendAmd").checked = Boolean(config.suspend_amdrsserv_on_game);
+    $("optSuspendSearch").checked = Boolean(config.suspend_searchhost_on_game);
+    $("optSuspendStore").checked = Boolean(config.suspend_winstore_on_game);
+    $("optPauseGamingSvcs").checked = Boolean(config.pause_gamingservices_on_game);
     $("optAutostart").checked = Boolean(autostart_enabled);
     if (document.activeElement !== $("optHotkey")) {
       $("optHotkey").value = config.hotkey || "Ctrl+Alt+G";
@@ -322,6 +329,73 @@
     });
   }
 
+  const QUICK_HEAVY_APPS = [
+    { exe: "steamwebhelper.exe", label: "Steam WebHelper", hint: "Оверлей/веб-страницы Steam" },
+    { exe: "discord.exe", label: "Discord", hint: "Осторожно: Пауза отключит голос" },
+    { exe: "chrome.exe", label: "Google Chrome", hint: "Фоновые вкладки браузера" },
+  ];
+
+  function applyBackgroundRuleChange(exe, rule, prevRule) {
+    if (rule === prevRule) return;
+    const applyRule = () => {
+      const cfg = structuredClone(snapshot.config);
+      for (const k of ["eco", "suspend", "whitelist"]) {
+        cfg.background_rules[k] = (cfg.background_rules[k] || []).filter((x) => x.toLowerCase() !== exe);
+      }
+      if (rule !== "none") cfg.background_rules[rule].push(exe);
+      let msg = "";
+      if (snapshot.active) {
+        if (rule === "none" || rule === "whitelist") {
+          msg = prevRule === "suspend"
+            ? `${exe} разморожен на лету`
+            : `${exe}: правило снято на лету`;
+        } else {
+          msg = `${exe} → ${rule === "eco" ? "Eco" : "Пауза"} (на лету)`;
+        }
+      }
+      saveCfg(cfg, msg);
+    };
+
+    const warn = getRuleWarning(exe, rule);
+    if (warn) {
+      openWarningModal(warn.title, warn.body, applyRule);
+    } else {
+      applyRule();
+    }
+  }
+
+  function renderQuickHeavyApps(eco, susp, wl, runningMap) {
+    const host = $("quickHeavyApps");
+    if (!host) return;
+    host.innerHTML = QUICK_HEAVY_APPS.map((item) => {
+      const rule = susp.has(item.exe) ? "suspend" : eco.has(item.exe) ? "eco" : wl.has(item.exe) ? "whitelist" : "none";
+      const ram = runningMap.get(item.exe)?.ram_mb || 0;
+      return `
+        <div class="quick-heavy-item">
+          <div class="quick-heavy-meta">
+            <div class="quick-heavy-title">
+              <span>${escapeHtml(item.label)}</span>
+              <span class="quick-heavy-ram">${ram > 0 ? formatMb(ram) : "не запущен"}</span>
+            </div>
+            <div class="quick-heavy-sub">${escapeHtml(item.exe)} • ${escapeHtml(item.hint)}</div>
+          </div>
+          <div class="rule-seg">
+            <button class="seg-btn ${rule === "eco" ? "active-eco" : ""}" title="${RULE_TOOLTIPS.eco}" data-qproc="${escapeHtml(item.exe)}" data-qrule="eco" data-qprev="${rule}">Eco</button>
+            <button class="seg-btn ${rule === "suspend" ? "active-suspend" : ""}" title="${RULE_TOOLTIPS.suspend}" data-qproc="${escapeHtml(item.exe)}" data-qrule="suspend" data-qprev="${rule}">Пауза</button>
+            <button class="seg-btn ${rule === "whitelist" ? "active-whitelist" : ""}" title="${RULE_TOOLTIPS.whitelist}" data-qproc="${escapeHtml(item.exe)}" data-qrule="whitelist" data-qprev="${rule}">Белый</button>
+            <button class="seg-btn ${rule === "none" ? "active-none" : ""}" title="${RULE_TOOLTIPS.none}" data-qproc="${escapeHtml(item.exe)}" data-qrule="none" data-qprev="${rule}">—</button>
+          </div>
+        </div>
+      `;
+    }).join("");
+
+    host.querySelectorAll(".seg-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        applyBackgroundRuleChange(btn.dataset.qproc, btn.dataset.qrule, btn.dataset.qprev);
+      });
+    });
+  }
+
   function renderProcesses() {
     if (!snapshot) return;
     const rules = snapshot.config.background_rules || { eco: [], suspend: [], whitelist: [] };
@@ -331,6 +405,7 @@
     const q = $("procSearch").value.trim().toLowerCase();
 
     const runningMap = new Map(processes.map((p) => [p.exe.toLowerCase(), p]));
+    renderQuickHeavyApps(eco, susp, wl, runningMap);
     const rowsMap = new Map();
 
     for (const exe of new Set([...eco, ...susp, ...wl])) {
@@ -382,33 +457,7 @@
         const exe = btn.dataset.proc;
         const rule = btn.dataset.rule;
         const prevRule = rows.find((r) => r.exe === exe)?.rule || "none";
-        if (rule === prevRule) return;
-
-        const applyRule = () => {
-          const cfg = structuredClone(snapshot.config);
-          for (const k of ["eco", "suspend", "whitelist"]) {
-            cfg.background_rules[k] = (cfg.background_rules[k] || []).filter((x) => x !== exe);
-          }
-          if (rule !== "none") cfg.background_rules[rule].push(exe);
-          let msg = "";
-          if (snapshot.active) {
-            if (rule === "none" || rule === "whitelist") {
-              msg = prevRule === "suspend"
-                ? `${exe} разморожен на лету`
-                : `${exe}: правило снято на лету`;
-            } else {
-              msg = `${exe} → ${rule === "eco" ? "Eco" : "Пауза"} (на лету)`;
-            }
-          }
-          saveCfg(cfg, msg);
-        };
-
-        const warn = getRuleWarning(exe, rule);
-        if (warn) {
-          openWarningModal(warn.title, warn.body, applyRule);
-        } else {
-          applyRule();
-        }
+        applyBackgroundRuleChange(exe, rule, prevRule);
       });
     });
   }
@@ -999,6 +1048,12 @@
       loadSnapshot();
       loadCaches();
     });
+    $("btnQuickStandby").addEventListener("click", async () => {
+      toast("Очищаю Standby List...");
+      const res = await invoke("purge_standby_list");
+      toast(res?.ok ? `Standby List: ${res.message}` : `Standby List: ${res?.message || "требуются права администратора"}`);
+      loadSnapshot();
+    });
 
     // Games actions
     $("btnAddGameRunning").addEventListener("click", () => {
@@ -1165,10 +1220,17 @@
       cfg.trim_background_ram_on_enter = $("optTrimRam").checked;
       cfg.clean_temp_on_enter = $("optCleanTemp").checked;
       cfg.show_notifications = $("optNotify").checked;
+      cfg.auto_hide_on_game = $("optAutoHideOnGame").checked;
+      cfg.purge_standby_on_game = $("optPurgeStandby").checked;
+      cfg.pause_wsearch_on_game = $("optPauseWsearch").checked;
+      cfg.suspend_amdrsserv_on_game = $("optSuspendAmd").checked;
+      cfg.suspend_searchhost_on_game = $("optSuspendSearch").checked;
+      cfg.suspend_winstore_on_game = $("optSuspendStore").checked;
+      cfg.pause_gamingservices_on_game = $("optPauseGamingSvcs").checked;
       cfg.power_plan_on_game = $("optPowerPlan").value || "";
       saveCfg(cfg);
     };
-    ["optAutoDetect", "optTrimRam", "optCleanTemp", "optNotify", "optPowerPlan"].forEach((id) => {
+    ["optAutoDetect", "optTrimRam", "optCleanTemp", "optNotify", "optAutoHideOnGame", "optPurgeStandby", "optPauseWsearch", "optSuspendAmd", "optSuspendSearch", "optSuspendStore", "optPauseGamingSvcs", "optPowerPlan"].forEach((id) => {
       $(id).addEventListener("change", saveToggles);
     });
     $("optAutostart").addEventListener("change", async () => {
@@ -1216,6 +1278,13 @@
       clean_temp_on_enter: false,
       power_plan_on_game: "high",
       show_notifications: true,
+      auto_hide_on_game: true,
+      purge_standby_on_game: false,
+      pause_wsearch_on_game: false,
+      suspend_amdrsserv_on_game: false,
+      suspend_searchhost_on_game: false,
+      suspend_winstore_on_game: false,
+      pause_gamingservices_on_game: false,
       ping_target: ["1.1.1.1", 443],
       network_targets: [
         { id: "cloudflare", label: "Cloudflare", host: "1.1.1.1", port: 443, kind: "dns" },

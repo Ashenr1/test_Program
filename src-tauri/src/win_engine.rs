@@ -1724,6 +1724,108 @@ fn find_first_matching_proc(
     }
 }
 
+pub fn is_windows_service_running(name: &str) -> bool {
+    query_windows_service_state(name) == "RUNNING"
+}
+
+pub fn stop_windows_service(name: &str) -> Result<(), String> {
+    let out = Command::new("sc")
+        .args(["stop", name])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("Не удалось запустить sc stop {}: {}", name, e))?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let msg = win_ffi::oem_bytes_to_string(&out.stdout).trim().to_string();
+    if msg.contains("5") || msg.to_lowercase().contains("отказано") || msg.to_lowercase().contains("access is denied") {
+        Err(format!("Требуются права администратора для остановки службы {}", name))
+    } else {
+        Err(format!("Не удалось остановить службу {}: {}", name, msg))
+    }
+}
+
+pub fn start_windows_service(name: &str) -> Result<(), String> {
+    let out = Command::new("sc")
+        .args(["start", name])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("Не удалось запустить sc start {}: {}", name, e))?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let msg = win_ffi::oem_bytes_to_string(&out.stdout).trim().to_string();
+    if msg.to_lowercase().contains("already been started") || msg.to_lowercase().contains("уже запущена") {
+        Ok(())
+    } else {
+        Err(format!("Не удалось запустить службу {}: {}", name, msg))
+    }
+}
+
+fn enable_privilege(priv_name: &str) -> Result<(), String> {
+    unsafe {
+        let mut token: win_ffi::HANDLE = ptr::null_mut();
+        if win_ffi::OpenProcessToken(
+            win_ffi::GetCurrentProcess(),
+            win_ffi::TOKEN_ADJUST_PRIVILEGES | win_ffi::TOKEN_QUERY,
+            &mut token,
+        ) == 0
+        {
+            return Err("Не удалось открыть токен процесса".to_string());
+        }
+        let mut luid = win_ffi::LUID::default();
+        let wname = win_ffi::to_wide(priv_name);
+        if win_ffi::LookupPrivilegeValueW(ptr::null(), wname.as_ptr(), &mut luid) == 0 {
+            win_ffi::CloseHandle(token);
+            return Err(format!("Привилегия {} не найдена", priv_name));
+        }
+        let tp = win_ffi::TOKEN_PRIVILEGES {
+            PrivilegeCount: 1,
+            Privileges: [win_ffi::LUID_AND_ATTRIBUTES {
+                Luid: luid,
+                Attributes: win_ffi::SE_PRIVILEGE_ENABLED,
+            }],
+        };
+        let ok = win_ffi::AdjustTokenPrivileges(
+            token,
+            0,
+            &tp,
+            size_of::<win_ffi::TOKEN_PRIVILEGES>() as u32,
+            ptr::null_mut(),
+            ptr::null_mut(),
+        );
+        let err = win_ffi::GetLastError();
+        win_ffi::CloseHandle(token);
+        if ok == 0 || err != win_ffi::ERROR_SUCCESS as u32 {
+            return Err("Требуются права администратора (запустите программу от имени администратора)".to_string());
+        }
+    }
+    Ok(())
+}
+
+/// Очищает Standby List (кэш оперативной памяти Windows). Требуются права администратора.
+pub fn purge_standby_list() -> Result<f64, String> {
+    let before = get_ram_stats().available_gb;
+    enable_privilege("SeProfileSingleProcessPrivilege")?;
+    let mut cmd: u32 = win_ffi::MEMORY_PURGE_STANDBY_LIST;
+    let status = unsafe {
+        win_ffi::NtSetSystemInformation(
+            win_ffi::SYSTEM_MEMORY_LIST_INFORMATION,
+            &mut cmd as *mut u32 as *mut c_void,
+            size_of::<u32>() as u32,
+        )
+    };
+    if status != 0 {
+        let ustatus = status as u32;
+        if ustatus == 0xC000_0061 || ustatus == 0xC000_0022 {
+            return Err("Требуются права администратора для очистки Standby List".to_string());
+        }
+        return Err(format!("Ошибка NtSetSystemInformation (0x{:08X})", ustatus));
+    }
+    let after = get_ram_stats().available_gb;
+    Ok(round1(((after - before).max(0.0)) * 1024.0))
+}
+
 fn query_windows_service_state(name: &str) -> String {
     let Ok(out) = Command::new("sc")
         .args(["query", name])

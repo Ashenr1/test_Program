@@ -44,6 +44,7 @@ struct InnerState {
     eco_pids: HashSet<u32>,
     boosted_pids: HashSet<u32>,
     suspended_pids: HashSet<u32>,
+    stopped_services: HashSet<String>,
     prev_power_guid: String,
     last_freed_mb: f64,
     last_temp_freed_mb: f64,
@@ -67,6 +68,7 @@ pub struct GameBoosterController {
     inner: Mutex<InnerState>,
     on_change: Mutex<Option<ChangeFn>>,
     on_notify: Mutex<Option<NotifyFn>>,
+    on_hide_window: Mutex<Option<ChangeFn>>,
     stopped: Mutex<bool>,
 }
 
@@ -85,6 +87,7 @@ impl GameBoosterController {
                 eco_pids: HashSet::new(),
                 boosted_pids: HashSet::new(),
                 suspended_pids: HashSet::new(),
+                stopped_services: HashSet::new(),
                 prev_power_guid: String::new(),
                 last_freed_mb: 0.0,
                 last_temp_freed_mb: 0.0,
@@ -92,6 +95,7 @@ impl GameBoosterController {
             }),
             on_change: Mutex::new(None),
             on_notify: Mutex::new(None),
+            on_hide_window: Mutex::new(None),
             stopped: Mutex::new(false),
         });
         ctrl.recover_previous_session();
@@ -101,6 +105,17 @@ impl GameBoosterController {
     pub fn set_callbacks(&self, on_change: ChangeFn, on_notify: NotifyFn) {
         *self.on_change.lock().unwrap() = Some(on_change);
         *self.on_notify.lock().unwrap() = Some(on_notify);
+    }
+
+    pub fn set_hide_window_callback(&self, on_hide_window: ChangeFn) {
+        *self.on_hide_window.lock().unwrap() = Some(on_hide_window);
+    }
+
+    fn hide_window(&self) {
+        let cb = self.on_hide_window.lock().unwrap().clone();
+        if let Some(f) = cb {
+            f();
+        }
     }
 
     fn emit_change(&self) {
@@ -129,15 +144,21 @@ impl GameBoosterController {
                 resumed += 1;
             }
         }
+        let mut restarted = 0usize;
+        for svc in &state.stopped_services {
+            if we::start_windows_service(svc).is_ok() {
+                restarted += 1;
+            }
+        }
         if !state.prev_power_guid.is_empty() {
             we::set_power_plan(&state.prev_power_guid);
         }
         config::clear_recovery_state();
-        if resumed > 0 {
-            self.inner
-                .lock()
-                .unwrap()
-                .log(format!("Восстановлено процессов после прошлого сбоя: {}", resumed));
+        if resumed > 0 || restarted > 0 {
+            self.inner.lock().unwrap().log(format!(
+                "Восстановлено после прошлого сбоя: процессов={}, служб={}",
+                resumed, restarted
+            ));
         }
     }
 
@@ -357,12 +378,13 @@ impl GameBoosterController {
 
         let s = self.inner.lock().unwrap();
         let pids: Vec<u32> = s.suspended_pids.iter().copied().collect();
+        let svcs: Vec<String> = s.stopped_services.iter().cloned().collect();
         let pg = s.prev_power_guid.clone();
         drop(s);
-        if pids.is_empty() && pg.is_empty() {
+        if pids.is_empty() && svcs.is_empty() && pg.is_empty() {
             config::clear_recovery_state();
         } else {
-            config::save_recovery_state(&pids, &pg);
+            config::save_recovery_state(&pids, &pg, &svcs);
         }
     }
 
@@ -562,9 +584,10 @@ impl GameBoosterController {
 
         {
             let s = self.inner.lock().unwrap();
-            if !s.suspended_pids.is_empty() || !s.prev_power_guid.is_empty() {
+            if !s.suspended_pids.is_empty() || !s.stopped_services.is_empty() || !s.prev_power_guid.is_empty() {
                 let pids: Vec<u32> = s.suspended_pids.iter().copied().collect();
-                config::save_recovery_state(&pids, &s.prev_power_guid);
+                let svcs: Vec<String> = s.stopped_services.iter().cloned().collect();
+                config::save_recovery_state(&pids, &s.prev_power_guid, &svcs);
             }
         }
 
@@ -573,7 +596,20 @@ impl GameBoosterController {
     }
 
     pub fn enable_game_mode(&self, manual: bool, game_name: &str, game_exe: &str) {
-        let (target_plan, trim_ram, clean_temp, age_h, label) = {
+        let (
+            target_plan,
+            trim_ram,
+            clean_temp,
+            age_h,
+            auto_hide,
+            purge_standby,
+            pause_wsearch,
+            suspend_amd,
+            suspend_search,
+            suspend_store,
+            pause_gaming_svcs,
+            label,
+        ) = {
             let mut s = self.inner.lock().unwrap();
             if s.active {
                 return;
@@ -594,6 +630,13 @@ impl GameBoosterController {
                 s.config.trim_background_ram_on_enter,
                 s.config.clean_temp_on_enter,
                 s.config.temp_min_age_hours,
+                s.config.auto_hide_on_game,
+                s.config.purge_standby_on_game,
+                s.config.pause_wsearch_on_game,
+                s.config.suspend_amdrsserv_on_game,
+                s.config.suspend_searchhost_on_game,
+                s.config.suspend_winstore_on_game,
+                s.config.pause_gamingservices_on_game,
                 label,
             )
         };
@@ -611,6 +654,94 @@ impl GameBoosterController {
         {
             let mut s = self.inner.lock().unwrap();
             s.last_freed_mb = freed;
+        }
+
+        // Опциональная заморозка системных/оверлейных процессов (с возвратом при выходе)
+        let mut extra_targets: Vec<&str> = Vec::new();
+        if suspend_amd {
+            extra_targets.push("amdrsserv.exe");
+        }
+        if suspend_search {
+            extra_targets.push("searchhost.exe");
+        }
+        if suspend_store {
+            extra_targets.push("winstore.app.exe");
+        }
+        if !extra_targets.is_empty() {
+            let procs = we::list_processes();
+            let mut extra_pids = Vec::new();
+            for p in procs {
+                if extra_targets.contains(&p.name_lower.as_str()) {
+                    let already = self.inner.lock().unwrap().suspended_pids.contains(&p.pid);
+                    if !already {
+                        if trim_ram {
+                            we::trim_process_working_set(p.pid);
+                        }
+                        if we::suspend_process(p.pid) {
+                            self.inner.lock().unwrap().suspended_pids.insert(p.pid);
+                            extra_pids.push(p.name_lower);
+                        }
+                    }
+                }
+            }
+            if !extra_pids.is_empty() {
+                self.inner
+                    .lock()
+                    .unwrap()
+                    .log(format!("Временно заморожено: {}", extra_pids.join(", ")));
+            }
+        }
+
+        // Опциональная временная остановка служб Windows Search (WSearch) и Gaming Services
+        let mut svc_targets: Vec<&str> = Vec::new();
+        if pause_wsearch {
+            svc_targets.push("WSearch");
+        }
+        if pause_gaming_svcs {
+            svc_targets.push("GamingServices");
+            svc_targets.push("GamingServicesNet");
+        }
+        for svc in svc_targets {
+            if we::is_windows_service_running(svc) {
+                match we::stop_windows_service(svc) {
+                    Ok(()) => {
+                        let mut s = self.inner.lock().unwrap();
+                        s.stopped_services.insert(svc.to_string());
+                        s.log(format!("Служба {} временно остановлена на время игры", svc));
+                    }
+                    Err(e) => {
+                        self.inner.lock().unwrap().log(format!("{}: {}", svc, e));
+                    }
+                }
+            }
+        }
+
+        // Сохраняем актуальное состояние аварийного восстановления
+        {
+            let s = self.inner.lock().unwrap();
+            if !s.suspended_pids.is_empty() || !s.stopped_services.is_empty() || !s.prev_power_guid.is_empty() {
+                let pids: Vec<u32> = s.suspended_pids.iter().copied().collect();
+                let svcs: Vec<String> = s.stopped_services.iter().cloned().collect();
+                config::save_recovery_state(&pids, &s.prev_power_guid, &svcs);
+            }
+        }
+
+        // Опциональная очистка Standby List (кэша ОЗУ Windows)
+        if purge_standby {
+            match we::purge_standby_list() {
+                Ok(mb) => {
+                    self.inner
+                        .lock()
+                        .unwrap()
+                        .log(format!("Очищен Standby List: ~{} МБ", mb));
+                }
+                Err(e) => {
+                    self.inner
+                        .lock()
+                        .unwrap()
+                        .log(format!("Standby List: {}", e));
+                }
+            }
         }
 
         if clean_temp {
@@ -631,10 +762,13 @@ impl GameBoosterController {
             &format!("{} • Освобождено {} МБ", label, freed),
         );
         self.emit_change();
+        if !manual && auto_hide {
+            self.hide_window();
+        }
     }
 
     pub fn disable_game_mode(&self, manual_stop: bool, silent: bool) {
-        let (susp, eco_boost, saved_prio, prev_guid, prev_label) = {
+        let (susp, svcs, eco_boost, saved_prio, prev_guid, prev_label) = {
             let mut s = self.inner.lock().unwrap();
             if !s.active {
                 return;
@@ -644,6 +778,7 @@ impl GameBoosterController {
                 s.suppressed_exes.insert(exe);
             }
             let susp: Vec<u32> = s.suspended_pids.drain().collect();
+            let svcs: Vec<String> = s.stopped_services.drain().collect();
             let mut eb: HashSet<u32> = s.eco_pids.drain().collect();
             eb.extend(s.boosted_pids.drain());
             let sp = std::mem::take(&mut s.saved_priorities);
@@ -652,13 +787,24 @@ impl GameBoosterController {
             s.active = false;
             s.manual_mode = false;
             s.active_game_exe.clear();
-            (susp, eb, sp, pg, label)
+            (susp, svcs, eb, sp, pg, label)
         };
 
         let mut resumed = 0usize;
         for pid in susp {
             if we::pid_exists(pid) && we::resume_process(pid) {
                 resumed += 1;
+            }
+        }
+        let mut restarted_svcs = 0usize;
+        for svc in svcs {
+            match we::start_windows_service(&svc) {
+                Ok(()) => restarted_svcs += 1,
+                Err(e) => self
+                    .inner
+                    .lock()
+                    .unwrap()
+                    .log(format!("Не удалось вернуть службу {}: {}", svc, e)),
             }
         }
         let mut restored = 0usize;
@@ -679,8 +825,8 @@ impl GameBoosterController {
         config::clear_recovery_state();
 
         self.inner.lock().unwrap().log(format!(
-            "Игровой режим ВЫКЛ ({}): восстановлено={}, разморожено={}",
-            prev_label, restored, resumed
+            "Игровой режим ВЫКЛ ({}): восстановлено={}, разморожено={}, служб={}",
+            prev_label, restored, resumed, restarted_svcs
         ));
         if !silent {
             self.notify(
@@ -774,5 +920,30 @@ impl GameBoosterController {
         self.notify("Очистка кэшей завершена", &format!("Освобождено {} МБ", freed));
         self.emit_change();
         (freed, items)
+    }
+
+    pub fn manual_purge_standby(&self) -> Result<f64, String> {
+        match we::purge_standby_list() {
+            Ok(freed_mb) => {
+                self.inner
+                    .lock()
+                    .unwrap()
+                    .log(format!("Очистка Standby List: освобождено ~{} МБ", freed_mb));
+                self.notify(
+                    "Standby List очищен",
+                    &format!("Освобождено ~{} МБ кэша ОЗУ", freed_mb),
+                );
+                self.emit_change();
+                Ok(freed_mb)
+            }
+            Err(err) => {
+                self.inner
+                    .lock()
+                    .unwrap()
+                    .log(format!("Ошибка очистки Standby List: {}", err));
+                self.emit_change();
+                Err(err)
+            }
+        }
     }
 }

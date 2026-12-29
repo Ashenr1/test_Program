@@ -145,6 +145,7 @@
               <div class="hero-quick-row">
                 <button class="btn-ghost" id="btnQuickTrim">Сжать RAM фона</button>
                 <button class="btn-ghost" id="btnQuickTemp">Очистить %TEMP%</button>
+                <button class="btn-ghost" id="btnQuickStandby" title="Требуются права администратора">Очистить Standby</button>
               </div>
             </div>
           </div>
@@ -242,6 +243,14 @@
             <div class="section-actions">
               <button class="btn-secondary" id="btnRefreshProcs">↻ Обновить</button>
             </div>
+          </div>
+
+          <div class="quick-heavy-card card">
+            <div class="card-header">
+              <h3>Быстрые правила: Steam, Discord, Chrome</h3>
+              <span class="muted-small">Переключение режима в один клик (работает на лету)</span>
+            </div>
+            <div class="quick-heavy-grid" id="quickHeavyApps"></div>
           </div>
 
           <div class="toolbar">
@@ -479,6 +488,83 @@
                 </div>
                 <label class="switch">
                   <input type="checkbox" id="optNotify" />
+                  <span class="slider"></span>
+                </label>
+              </div>
+
+              <div class="setting-row">
+                <div>
+                  <div class="setting-title">Выгружать окно в трей при запуске игры</div>
+                  <div class="setting-desc">Автоматически закрывает интерфейс WebView2 при автодетекте игры (~430 МБ ОЗУ)</div>
+                </div>
+                <label class="switch">
+                  <input type="checkbox" id="optAutoHideOnGame" />
+                  <span class="slider"></span>
+                </label>
+              </div>
+
+              <div class="setting-row">
+                <div>
+                  <div class="setting-title">Очищать Standby List перед игрой</div>
+                  <div class="setting-desc">Сбрасывает кэш ОЗУ Windows при входе в игру (нужны права администратора)</div>
+                </div>
+                <label class="switch">
+                  <input type="checkbox" id="optPurgeStandby" />
+                  <span class="slider"></span>
+                </label>
+              </div>
+
+              <div class="setting-row">
+                <div>
+                  <div class="setting-title">Останавливать Windows Search (WSearch) в игре</div>
+                  <div class="setting-desc">Временно выключает индексирование и запускает обратно при выходе (нужен админ)</div>
+                </div>
+                <label class="switch">
+                  <input type="checkbox" id="optPauseWsearch" />
+                  <span class="slider"></span>
+                </label>
+              </div>
+
+              <div class="setting-row">
+                <div>
+                  <div class="setting-title">Замораживать AMDRSServ (оверлей AMD) в игре</div>
+                  <div class="setting-desc">Ставит amdrsserv.exe на паузу на время игры с автовозвратом при выходе</div>
+                </div>
+                <label class="switch">
+                  <input type="checkbox" id="optSuspendAmd" />
+                  <span class="slider"></span>
+                </label>
+              </div>
+
+              <div class="setting-row">
+                <div>
+                  <div class="setting-title">Замораживать SearchHost (поиск «Пуск») в игре</div>
+                  <div class="setting-desc">Безопасная заморозка с автовозвратом при выходе и после сбоя</div>
+                </div>
+                <label class="switch">
+                  <input type="checkbox" id="optSuspendSearch" />
+                  <span class="slider"></span>
+                </label>
+              </div>
+
+              <div class="setting-row">
+                <div>
+                  <div class="setting-title">Замораживать Microsoft Store в игре</div>
+                  <div class="setting-desc">Временно ставит WinStore.App.exe на паузу (с автовозвратом при выходе)</div>
+                </div>
+                <label class="switch">
+                  <input type="checkbox" id="optSuspendStore" />
+                  <span class="slider"></span>
+                </label>
+              </div>
+
+              <div class="setting-row">
+                <div>
+                  <div class="setting-title">Останавливать Gaming Services в игре</div>
+                  <div class="setting-desc">Только для игр Steam/Epic (НЕ включайте для Game Pass/Xbox, нужен админ)</div>
+                </div>
+                <label class="switch">
+                  <input type="checkbox" id="optPauseGamingSvcs" />
                   <span class="slider"></span>
                 </label>
               </div>

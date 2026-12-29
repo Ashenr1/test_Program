@@ -44,6 +44,13 @@ struct CleanResult {
 }
 
 #[derive(Serialize)]
+struct StandbyResult {
+    ok: bool,
+    freed_mb: f64,
+    message: String,
+}
+
+#[derive(Serialize)]
 struct PowerPlansResponse {
     plans: Vec<PowerPlan>,
     active_guid: String,
@@ -241,6 +248,25 @@ async fn clean_temp(state: State<'_, AppState>) -> Result<CleanResult, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let (freed_mb, count) = ctrl.manual_clean_temp();
         CleanResult { freed_mb, count }
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn purge_standby_list(state: State<'_, AppState>) -> Result<StandbyResult, String> {
+    let ctrl = state.controller.clone();
+    tauri::async_runtime::spawn_blocking(move || match ctrl.manual_purge_standby() {
+        Ok(freed_mb) => StandbyResult {
+            ok: true,
+            freed_mb,
+            message: format!("Освобождено ~{} МБ кэша ОЗУ", freed_mb),
+        },
+        Err(err) => StandbyResult {
+            ok: false,
+            freed_mb: 0.0,
+            message: err,
+        },
     })
     .await
     .map_err(|e| e.to_string())
@@ -539,6 +565,7 @@ pub fn run() {
             toggle_game_mode,
             trim_background_ram,
             clean_temp,
+            purge_standby_list,
             get_cache_targets,
             clean_selected_caches,
             get_grouped_processes,
@@ -563,6 +590,7 @@ pub fn run() {
             // Register controller callbacks
             let h_change = handle.clone();
             let h_notify = handle.clone();
+            let h_hide = handle.clone();
             controller.set_callbacks(
                 Arc::new(move || {
                     let st = h_change.state::<AppState>();
@@ -579,6 +607,16 @@ pub fn run() {
                         .show();
                 }),
             );
+            controller.set_hide_window_callback(Arc::new(move || {
+                let h_main = h_hide.clone();
+                let _ = h_hide.run_on_main_thread(move || {
+                    if let Some(win) = h_main.get_webview_window("main") {
+                        let _ = win.destroy();
+                        let st = h_main.state::<AppState>();
+                        st.controller.log_message("Окно выгружено в трей для экономии ОЗУ");
+                    }
+                });
+            }));
 
             // Initial tray icon & menu
             let (ram, active, _) = controller.get_tray_status();
