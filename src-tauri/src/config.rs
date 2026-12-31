@@ -123,6 +123,8 @@ pub struct ToolsConfig {
     pub zapret_path: String,
     #[serde(default)]
     pub tgws_path: String,
+    #[serde(default)]
+    pub tgws_watchdog: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

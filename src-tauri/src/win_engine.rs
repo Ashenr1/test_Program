@@ -116,6 +116,8 @@ pub struct GroupedProcess {
     pub display_name: String,
     pub pids: Vec<u32>,
     pub ram_mb: f64,
+    #[serde(default)]
+    pub exe_path: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -489,8 +491,10 @@ pub fn pid_exists(pid: u32) -> bool {
         if h.is_null() {
             return false;
         }
+        let mut exit_code: u32 = 0;
+        let ok = win_ffi::GetExitCodeProcess(h, &mut exit_code);
         win_ffi::CloseHandle(h);
-        true
+        ok != 0 && exit_code == 259 // STILL_ACTIVE
     }
 }
 
@@ -588,6 +592,7 @@ pub fn get_grouped_processes() -> Vec<GroupedProcess> {
             display_name: p.name,
             pids: Vec::new(),
             ram_mb: 0.0,
+            exe_path: get_process_exe_path(p.pid).unwrap_or_default(),
         });
         entry.pids.push(p.pid);
         entry.ram_mb += mb;
@@ -973,38 +978,57 @@ pub fn get_cache_targets() -> Vec<CacheTarget> {
 }
 
 pub fn clean_selected_caches(keys: &[String]) -> (f64, usize) {
-    let targets: HashMap<String, CacheTarget> = get_cache_targets()
-        .into_iter()
-        .map(|t| (t.key.clone(), t))
-        .collect();
+    let local_app = std::env::var("LOCALAPPDATA").unwrap_or_default();
+    let local = PathBuf::from(&local_app);
+    let temp = std::env::temp_dir();
+
     let mut total_mb = 0.0_f64;
     let mut total_items = 0usize;
 
     for k in keys {
-        let Some(t) = targets.get(k) else {
-            continue;
-        };
-        if k == "recycle_bin" {
-            let before = t.size_mb;
-            let hr = unsafe {
-                win_ffi::SHEmptyRecycleBinW(
-                    ptr::null_mut(),
-                    ptr::null(),
-                    win_ffi::SHERB_NOCONFIRMATION
-                        | win_ffi::SHERB_NOPROGRESSUI
-                        | win_ffi::SHERB_NOSOUND,
-                )
-            };
-            if hr == 0 && before > 0.0 {
-                total_mb += before;
-                total_items += 1;
+        match k.as_str() {
+            "recycle_bin" => {
+                let (before, _) = query_recycle_bin();
+                let hr = unsafe {
+                    win_ffi::SHEmptyRecycleBinW(
+                        ptr::null_mut(),
+                        ptr::null(),
+                        win_ffi::SHERB_NOCONFIRMATION
+                            | win_ffi::SHERB_NOPROGRESSUI
+                            | win_ffi::SHERB_NOSOUND,
+                    )
+                };
+                if hr == 0 && before > 0.0 {
+                    total_mb += before;
+                    total_items += 1;
+                }
             }
-        } else {
-            for p in &t.paths {
-                let (bytes, cnt) = clean_directory(Path::new(p), 0.0);
+            "temp" => {
+                let (bytes, cnt) = clean_directory(&temp, 0.0);
                 total_mb += bytes as f64 / (1024.0 * 1024.0);
                 total_items += cnt;
             }
+            "steam_html" => {
+                let p = local.join("Steam").join("htmlcache");
+                let (bytes, cnt) = clean_directory(&p, 0.0);
+                total_mb += bytes as f64 / (1024.0 * 1024.0);
+                total_items += cnt;
+            }
+            "amd_shader" => {
+                for sub in ["DxCache", "DxcCache"] {
+                    let p = local.join("AMD").join(sub);
+                    let (bytes, cnt) = clean_directory(&p, 0.0);
+                    total_mb += bytes as f64 / (1024.0 * 1024.0);
+                    total_items += cnt;
+                }
+            }
+            "dx_shader" => {
+                let p = local.join("D3DSCache");
+                let (bytes, cnt) = clean_directory(&p, 0.0);
+                total_mb += bytes as f64 / (1024.0 * 1024.0);
+                total_items += cnt;
+            }
+            _ => {}
         }
     }
     (round1(total_mb), total_items)
@@ -1353,10 +1377,7 @@ fn write_utf16le_bom(path: &Path, text: &str) -> std::io::Result<()> {
 
 pub fn is_autostart_enabled_cached() -> bool {
     if let Ok(guard) = AUTOSTART_CACHE.lock() {
-        if let Some((val, ts)) = *guard {
-            if ts.elapsed() < Duration::from_secs(60) {
-                return val;
-            }
+        if let Some((val, _)) = *guard {
             return val;
         }
     }
@@ -1383,11 +1404,7 @@ pub fn is_autostart_enabled() -> bool {
 }
 
 pub fn set_autostart(enabled: bool) -> bool {
-    if let Ok(mut guard) = AUTOSTART_CACHE.lock() {
-        *guard = None;
-    }
-
-    if enabled {
+    let ok = if enabled {
         let Ok(exe) = std::env::current_exe() else {
             return false;
         };
@@ -1397,12 +1414,12 @@ pub fn set_autostart(enabled: bool) -> bool {
             return false;
         }
         let xml_str = xml_path.to_string_lossy().into_owned();
-        let ok = run_schtasks(&["/Create", "/TN", AUTOSTART_TASK_NAME, "/XML", &xml_str, "/F"]);
+        let res = run_schtasks(&["/Create", "/TN", AUTOSTART_TASK_NAME, "/XML", &xml_str, "/F"]);
         let _ = fs::remove_file(&xml_path);
-        if ok {
+        if res {
             delete_legacy_run_autostart();
         }
-        ok
+        res
     } else {
         delete_legacy_run_autostart();
         if schtasks_query_exists() {
@@ -1410,7 +1427,12 @@ pub fn set_autostart(enabled: bool) -> bool {
         } else {
             true
         }
+    };
+    let actual = if ok { enabled } else { refresh_autostart_cache() };
+    if let Ok(mut guard) = AUTOSTART_CACHE.lock() {
+        *guard = Some((actual, Instant::now()));
     }
+    ok
 }
 
 pub fn get_steam_library_paths() -> Vec<PathBuf> {
@@ -2017,6 +2039,8 @@ pub struct ToolsStatus {
     pub zapret_strategies: Vec<String>,
     pub zapret_is_raw_exe: bool,
     pub zapret_lists_dir: String,
+    #[serde(default)]
+    pub zapret_list_files: Vec<String>,
     pub youtube_ping_ms: Option<u32>,
     pub discord_ping_ms: Option<u32>,
     pub youtube_check: HttpProbeResult,
@@ -2117,9 +2141,9 @@ fn resolve_zapret_root(path_str: &str) -> Option<PathBuf> {
     }
 }
 
-pub fn discover_zapret_layout(path_str: &str) -> (Vec<String>, String) {
+pub fn discover_zapret_layout(path_str: &str) -> (Vec<String>, String, Vec<String>) {
     let Some(root) = resolve_zapret_root(path_str) else {
-        return (Vec::new(), String::new());
+        return (Vec::new(), String::new(), Vec::new());
     };
     let mut strategies = Vec::new();
     if let Ok(entries) = fs::read_dir(&root) {
@@ -2170,12 +2194,143 @@ pub fn discover_zapret_layout(path_str: &str) -> (Vec<String>, String) {
         }
     });
     let lists_dir = root.join("lists");
+    let mut list_files = Vec::new();
     let lists_str = if lists_dir.is_dir() {
+        if let Ok(rd) = fs::read_dir(&lists_dir) {
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.is_file()
+                    && p.extension()
+                        .and_then(|x| x.to_str())
+                        .map(|x| x.eq_ignore_ascii_case("txt"))
+                        .unwrap_or(false)
+                {
+                    list_files.push(p.to_string_lossy().to_string());
+                }
+            }
+        }
+        list_files.sort();
         lists_dir.to_string_lossy().to_string()
     } else {
         String::new()
     };
-    (strategies, lists_str)
+    (strategies, lists_str, list_files)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StrategyTestResult {
+    pub path: String,
+    pub name: String,
+    pub yt_ok: bool,
+    pub yt_ms: Option<u32>,
+    pub dc_ok: bool,
+    pub dc_ms: Option<u32>,
+    pub selected: bool,
+}
+
+pub fn autotest_zapret_strategies(
+    zapret_path_cfg: &str,
+    cancel: &AtomicBool,
+) -> Result<(Option<String>, Vec<StrategyTestResult>), String> {
+    let (strategies, _, _) = discover_zapret_layout(zapret_path_cfg);
+    if strategies.is_empty() {
+        return Err("В папке Zapret не найдено ни одного .bat-файла стратегии".to_string());
+    }
+    let to_test: Vec<String> = strategies.into_iter().take(12).collect();
+    let mut results: Vec<StrategyTestResult> = Vec::with_capacity(to_test.len());
+
+    for strat in &to_test {
+        if cancel.load(Ordering::SeqCst) {
+            break;
+        }
+        let name = Path::new(strat)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(strat)
+            .to_string();
+
+        let _ = stop_external_tool("zapret");
+        let _ = wait_tool_stopped("zapret", 4000);
+        thread::sleep(Duration::from_millis(250));
+        if launch_external_tool(strat).is_err() {
+            results.push(StrategyTestResult {
+                path: strat.clone(),
+                name,
+                yt_ok: false,
+                yt_ms: None,
+                dc_ok: false,
+                dc_ms: None,
+                selected: false,
+            });
+            continue;
+        }
+        thread::sleep(Duration::from_millis(1800));
+        let yt_h = thread::spawn(|| probe_https("https://www.youtube.com", 3));
+        let dc_h = thread::spawn(|| probe_https("https://discord.com/api/v9/gateway", 3));
+        let yt = yt_h.join().unwrap_or(HttpProbeResult {
+            ok: false,
+            status_code: None,
+            latency_ms: None,
+            detail: "Ошибка".into(),
+        });
+        let dc = dc_h.join().unwrap_or(HttpProbeResult {
+            ok: false,
+            status_code: None,
+            latency_ms: None,
+            detail: "Ошибка".into(),
+        });
+        results.push(StrategyTestResult {
+            path: strat.clone(),
+            name,
+            yt_ok: yt.ok,
+            yt_ms: yt.latency_ms,
+            dc_ok: dc.ok,
+            dc_ms: dc.latency_ms,
+            selected: false,
+        });
+    }
+
+    // Выбираем лучшую: сначала обе ОК, затем одна ОК, затем минимальная суммарная задержка
+    let best_idx = results
+        .iter()
+        .enumerate()
+        .max_by_key(|(_, r)| {
+            let ok_score = (r.yt_ok as i32) + (r.dc_ok as i32);
+            let total_ms = r.yt_ms.unwrap_or(5000) + r.dc_ms.unwrap_or(5000);
+            (ok_score, -(total_ms as i32))
+        })
+        .map(|(i, _)| i);
+
+    let mut chosen: Option<String> = None;
+    if let Some(idx) = best_idx {
+        if results[idx].yt_ok || results[idx].dc_ok {
+            results[idx].selected = true;
+            chosen = Some(results[idx].path.clone());
+            // Перезапускаем выбранную лучшую стратегию, чтобы она осталась активной
+            let _ = restart_external_tool("zapret", &results[idx].path);
+        }
+    }
+    Ok((chosen, results))
+}
+
+pub fn open_text_file(path_str: &str) -> Result<(), String> {
+    let p = Path::new(path_str.trim());
+    if !p.exists() || !p.is_file() {
+        return Err("Файл не найден".to_string());
+    }
+    let ext = p
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+    if ext != "txt" {
+        return Err("Открытие доступно только для .txt списков".to_string());
+    }
+    Command::new("notepad.exe")
+        .arg(p)
+        .spawn()
+        .map_err(|e| format!("Не удалось открыть файл: {}", e))?;
+    Ok(())
 }
 
 pub fn probe_https(url: &str, timeout_sec: u32) -> HttpProbeResult {
@@ -2506,7 +2661,7 @@ pub fn get_tools_status(
     } else {
         zapret.exe_path.as_str()
     };
-    let (zapret_strategies, zapret_lists_dir) = discover_zapret_layout(layout_seed);
+    let (zapret_strategies, zapret_lists_dir, zapret_list_files) = discover_zapret_layout(layout_seed);
     let zapret_is_raw_exe = is_raw_winws_exe(zapret_path_cfg);
 
     let mut tgws = find_first_matching_proc(
@@ -2578,6 +2733,7 @@ pub fn get_tools_status(
         zapret_strategies,
         zapret_is_raw_exe,
         zapret_lists_dir,
+        zapret_list_files,
         youtube_ping_ms: youtube_check.latency_ms,
         discord_ping_ms: discord_check.latency_ms,
         youtube_check,

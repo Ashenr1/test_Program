@@ -17,10 +17,16 @@
   let powerPlans = [];
   let procFilter = "all";
   let telemetryBusy = false;
+  let snapshotBusy = false;
   let netProbeBusy = false;
   let currentTab = "dashboard";
   let lastNetProbe = null;
   let pendingWarnAction = null;
+  let cancelWarnAction = null;
+  let lastGamesGridSig = "";
+  let lastPowerPlanSig = "";
+  let lastStratOptsSig = "";
+  let lastListFilesSig = "";
 
   const historyCpu = [];
   const historyGpu = [];
@@ -281,6 +287,16 @@
     const grid = $("gamesGrid");
     const games = snapshot.config.games || [];
     const running = snapshot.running_games || {};
+    const sig = JSON.stringify({
+      g: games.map((g) => [g.exe.toLowerCase(), g.name, g.priority_mode, Boolean(gameIcons[g.exe.toLowerCase()])]),
+      r: Object.entries(running).map(([k, v]) => [k, v.priority_name]).sort(),
+    });
+    if (sig === lastGamesGridSig) return;
+    // Не закрываем открытый select приоритета во время фонового опроса
+    if (grid.contains(document.activeElement) && document.activeElement.tagName === "SELECT") {
+      return;
+    }
+    lastGamesGridSig = sig;
     if (!games.length) {
       grid.innerHTML = `<div class="card empty-hint" style="grid-column:1/-1">Добавьте первую игру через кнопки справа сверху.</div>`;
       return;
@@ -504,15 +520,17 @@
     return null;
   }
 
-  function openWarningModal(title, htmlBody, onConfirm) {
+  function openWarningModal(title, htmlBody, onConfirm, onCancel = null) {
     $("warnTitle").textContent = title;
     $("warnBody").innerHTML = htmlBody;
     pendingWarnAction = onConfirm;
+    cancelWarnAction = onCancel;
     $("warningModal").classList.add("open");
   }
 
   function closeWarningModal() {
     pendingWarnAction = null;
+    cancelWarnAction = null;
     $("warningModal").classList.remove("open");
   }
 
@@ -550,11 +568,11 @@
   }
 
   async function probeNetwork() {
-    if (netProbeBusy) return;
+    if (netProbeBusy) return false;
     netProbeBusy = true;
     try {
       const res = await invoke("probe_network");
-      if (!res) return;
+      if (!res) return false;
       lastNetProbe = res;
       for (const item of res.items || []) {
         pushNetSample(item.id, item.ping_ms);
@@ -563,6 +581,7 @@
         pushNetSample("atlas", res.atlas.ping_ms);
       }
       renderNetwork();
+      return true;
     } finally {
       netProbeBusy = false;
     }
@@ -579,12 +598,17 @@
     const series = [];
     const cardsHtml = [];
 
+    const curPing = snapshot?.config?.ping_target || [];
+    const curPingHost = curPing[0] || "1.1.1.1";
+    const curPingPort = Number(curPing[1] || 443);
+
     (lastNetProbe.items || []).forEach((item, idx) => {
       const color = NET_COLORS[idx % NET_COLORS.length];
       const samples = netHistory.get(item.id) || [];
       const st = calcNetStats(samples);
       series.push({ id: item.id, label: item.label, color, samples });
       const canDel = !BUILTIN_NET_IDS.has(item.id);
+      const isMain = item.host === curPingHost && Number(item.port) === curPingPort;
       cardsHtml.push(`
         <div class="net-card" style="--net-color:${color}">
           <div class="net-card-head">
@@ -592,7 +616,10 @@
               <div class="net-card-title">${escapeHtml(item.label)}</div>
               <div class="net-card-host">${escapeHtml(item.host)}:${item.port}</div>
             </div>
-            ${canDel ? `<button class="net-del-btn" title="Удалить" data-net-del="${escapeHtml(item.id)}">×</button>` : ""}
+            <div class="net-card-btns">
+              <button class="net-pin-btn ${isMain ? "active" : ""}" title="${isMain ? "Используется на вкладке Обзор" : "Сделать основным для карточки Пинг на Обзоре"}" data-net-pin-host="${escapeHtml(item.host)}" data-net-pin-port="${item.port}">${isMain ? "★" : "☆"}</button>
+              ${canDel ? `<button class="net-del-btn" title="Удалить" data-net-del="${escapeHtml(item.id)}">×</button>` : ""}
+            </div>
           </div>
           <div class="net-card-rtt" style="color:${rttColor(item.ping_ms)}">
             ${item.ping_ms == null ? "таймаут" : `${item.ping_ms} мс`}
@@ -642,6 +669,15 @@
     `);
 
     grid.innerHTML = cardsHtml.join("");
+    grid.querySelectorAll("[data-net-pin-host]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const host = btn.dataset.netPinHost;
+        const port = Number(btn.dataset.netPinPort) || 443;
+        const cfg = structuredClone(snapshot.config);
+        cfg.ping_target = [host, port];
+        saveCfg(cfg, `Пинг на «Обзоре»: ${host}:${port}`).then(() => renderNetwork());
+      });
+    });
     grid.querySelectorAll("[data-net-del]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const id = btn.dataset.netDel;
@@ -748,7 +784,15 @@
     const sel = $("optPowerPlan");
     if (!sel || !powerPlans.length || !snapshot) return;
     const saved = snapshot.config.power_plan_on_game || "";
+    const hasSaved = !saved || powerPlans.some((p) => p.guid === saved);
+    const sig = JSON.stringify({ saved, hasSaved, plans: powerPlans.map((p) => [p.guid, p.name]) });
+    if (sig === lastPowerPlanSig) return;
+    if (document.activeElement === sel) return;
+    lastPowerPlanSig = sig;
     const opts = [{ guid: "", name: "Не менять (оставить текущую)" }, ...powerPlans];
+    if (!hasSaved) {
+      opts.push({ guid: saved, name: `⚠ Схема не найдена (${saved.slice(0, 8)}…)` });
+    }
     sel.innerHTML = opts
       .map((p) => `<option value="${escapeHtml(p.guid)}" ${p.guid === saved ? "selected" : ""}>${escapeHtml(p.name)}</option>`)
       .join("");
@@ -756,9 +800,15 @@
 
   // ─── Actions ──────────────────────────────────────────────────────────────
   async function loadSnapshot() {
-    snapshot = await invoke("get_snapshot");
-    renderSnapshot();
-    renderProcesses();
+    if (snapshotBusy) return;
+    snapshotBusy = true;
+    try {
+      snapshot = await invoke("get_snapshot");
+      renderSnapshot();
+      renderProcesses();
+    } finally {
+      snapshotBusy = false;
+    }
   }
 
   async function saveCfg(cfg, msg) {
@@ -866,7 +916,7 @@
     const filtered = processes.filter((p) => !q || p.exe.includes(q)).slice(0, 80);
     $("pickerList").innerHTML = filtered.length
       ? filtered.map((p) => `
-          <div class="picker-row" data-pick="${escapeHtml(p.display_name)}">
+          <div class="picker-row" data-pick="${escapeHtml(p.display_name)}" data-pick-path="${escapeHtml(p.exe_path || "")}">
             <span>${escapeHtml(p.display_name)}</span>
             <span>${formatMb(p.ram_mb)}</span>
           </div>
@@ -875,7 +925,8 @@
     $("pickerList").querySelectorAll(".picker-row").forEach((row) => {
       row.addEventListener("click", () => {
         const name = row.dataset.pick;
-        addGame(name, name.replace(/\.exe$/i, ""), "");
+        const exePath = row.dataset.pickPath || "";
+        addGame(name, name.replace(/\.exe$/i, ""), exePath);
         $("pickerModal").classList.remove("open");
       });
     });
@@ -895,6 +946,7 @@
   // ─── Zapret & TG WS Proxy Tab ─────────────────────────────────────────────
   let toolsBusy = false;
   let toolActionBusy = false;
+  let autotestBusy = false;
   let lastToolsStatus = null;
 
   function setToolButtonsDisabled(disabled) {
@@ -958,10 +1010,12 @@
     $("zapretRam").textContent = z.running
       ? (z.ram_mb > 0 ? formatMb(z.ram_mb) : "админ")
       : "—";
-    const svcText = z.service_status
+    const svcEl = $("zapretSvc");
+    const svcFull = z.service_status
       ? (st.zapret_service_name ? `${st.zapret_service_name}: ${z.service_status}` : z.service_status)
       : "нет службы";
-    $("zapretSvc").textContent = svcText;
+    svcEl.textContent = z.service_status || "нет службы";
+    svcEl.title = svcFull;
     $("zapretWl").textContent = z.whitelisted ? "Защищён" : "Не защищён";
     $("zapretWl").style.color = z.whitelisted ? "var(--emerald)" : "var(--amber)";
     if (document.activeElement !== $("zapretPathInput")) {
@@ -999,17 +1053,43 @@
     if (strategies.length > 0 || listsDir) {
       stratRow.style.display = "flex";
       const curPath = (toolsCfg.zapret_path || "").toLowerCase();
-      const opts = ['<option value="">Выберите .bat-стратегию...</option>']
-        .concat(strategies.map((p) => {
-          const name = p.split(/[\\/]/).pop();
-          const sel = p.toLowerCase() === curPath ? " selected" : "";
-          return `<option value="${escapeHtml(p)}"${sel}>${escapeHtml(name)}</option>`;
-        }));
-      if (document.activeElement !== stratSel) {
+      const optsSig = JSON.stringify({ strategies, curPath });
+      if (optsSig !== lastStratOptsSig) {
+        lastStratOptsSig = optsSig;
+        const opts = ['<option value="">Выберите .bat-стратегию...</option>']
+          .concat(strategies.map((p) => {
+            const name = p.split(/[\\/]/).pop();
+            const sel = p.toLowerCase() === curPath ? " selected" : "";
+            return `<option value="${escapeHtml(p)}"${sel}>${escapeHtml(name)}</option>`;
+          }));
         stratSel.innerHTML = opts.join("");
       }
+      $("btnAutotestZapret").style.display = strategies.length > 0 ? "inline-flex" : "none";
     } else {
       stratRow.style.display = "none";
+    }
+
+    const listFiles = Array.isArray(st.zapret_list_files) ? st.zapret_list_files : [];
+    const listRow = $("zapretListFilesRow");
+    const listSig = listFiles.join("|");
+    if (listFiles.length > 0) {
+      listRow.style.display = "flex";
+      if (listSig !== lastListFilesSig) {
+        lastListFilesSig = listSig;
+        listRow.innerHTML = listFiles.map((fp) => {
+          const nm = fp.split(/[\\/]/).pop();
+          return `<button class="list-file-chip" data-open-list="${escapeHtml(fp)}" title="Открыть в Блокноте: ${escapeHtml(fp)}">📄 ${escapeHtml(nm)}</button>`;
+        }).join("");
+        listRow.querySelectorAll("[data-open-list]").forEach((btn) => {
+          btn.addEventListener("click", () => invoke("open_list_file", { path: btn.dataset.openList }));
+        });
+      }
+    } else {
+      listRow.style.display = "none";
+    }
+
+    if ($("optTgwsWatchdog")) {
+      $("optTgwsWatchdog").checked = Boolean(toolsCfg.tgws_watchdog);
     }
 
     // TG WS Proxy
@@ -1226,12 +1306,9 @@
     });
 
     // Warning modal
-    let cancelWarnAction = null;
-    const origCloseWarn = closeWarningModal;
     const closeWarnWithCancel = () => {
       const cfn = cancelWarnAction;
-      cancelWarnAction = null;
-      origCloseWarn();
+      closeWarningModal();
       if (cfn) cfn();
     };
     $("btnCloseWarn").addEventListener("click", closeWarnWithCancel);
@@ -1240,16 +1317,15 @@
       if (e.target === $("warningModal")) closeWarnWithCancel();
     });
     $("btnWarnConfirm").addEventListener("click", () => {
-      cancelWarnAction = null;
       const fn = pendingWarnAction;
-      origCloseWarn();
+      closeWarningModal();
       if (fn) fn();
     });
 
     // Network tab
-    $("btnProbeNow").addEventListener("click", () => {
-      probeNetwork();
-      toast("Пинг обновлён");
+    $("btnProbeNow").addEventListener("click", async () => {
+      const ran = await probeNetwork();
+      if (ran) toast("Пинг обновлён");
     });
     $("btnFlushDns").addEventListener("click", async () => {
       toast("Сбрасываю DNS-кэш...");
@@ -1260,17 +1336,27 @@
     $("btnAddNetTarget").addEventListener("click", () => {
       const label = $("netAddLabel").value.trim();
       const host = $("netAddHost").value.trim();
-      const port = Math.max(1, Math.min(65535, parseInt($("netAddPort").value, 10) || 443));
+      const rawPort = $("netAddPort").value.trim();
+      const port = rawPort === "" ? 443 : Number(rawPort);
       if (!host) {
         toast("Укажите IP или домен");
         return;
       }
+      if (!Number.isInteger(port) || port < 1 || port > 65535) {
+        toast("Порт должен быть от 1 до 65535");
+        return;
+      }
       const cfg = structuredClone(snapshot.config);
-      const id = `custom_${Date.now()}`;
       cfg.network_targets = cfg.network_targets || [];
+      if (cfg.network_targets.some((t) => t.host.toLowerCase() === host.toLowerCase() && Number(t.port) === port)) {
+        toast(`Сервер ${host}:${port} уже добавлен`);
+        return;
+      }
+      const id = `custom_${Date.now()}`;
       cfg.network_targets.push({ id, label: label || host, host, port, kind: "custom" });
       $("netAddLabel").value = "";
       $("netAddHost").value = "";
+      $("netAddPort").value = "443";
       saveCfg(cfg, `Добавлен сервер: ${label || host}`).then(() => probeNetwork());
     });
 
@@ -1315,6 +1401,69 @@
         toast(`Скопировано: ${addr}`);
       } catch {
         toast(addr);
+      }
+    });
+    $("optTgwsWatchdog").addEventListener("change", async () => {
+      const cfg = structuredClone(snapshot.config);
+      cfg.tools = cfg.tools || { zapret_path: "", tgws_path: "", tgws_watchdog: false };
+      cfg.tools.tgws_watchdog = $("optTgwsWatchdog").checked;
+      await saveCfg(
+        cfg,
+        cfg.tools.tgws_watchdog
+          ? "Watchdog TG WS Proxy включён (автоперезапуск при падении)"
+          : "Watchdog TG WS Proxy выключен"
+      );
+    });
+    $("btnAutotestZapret").addEventListener("click", async () => {
+      const btn = $("btnAutotestZapret");
+      if (autotestBusy) {
+        await invoke("stop_autotest");
+        toast("Останавливаю автоподбор после текущей стратегии...");
+        return;
+      }
+      const zapretPath = $("zapretPathInput").value.trim();
+      if (!zapretPath) {
+        toast("Сначала укажите папку или файл Zapret");
+        return;
+      }
+      autotestBusy = true;
+      toolActionBusy = true;
+      setToolButtonsDisabled(true);
+      btn.textContent = "Стоп";
+      const box = $("zapretAutotestBox");
+      box.style.display = "block";
+      box.innerHTML = `<div class="empty-hint">Тестирую .bat-стратегии по HTTPS (YouTube + Discord)... это займёт 15–45 сек.</div>`;
+      try {
+        const res = await invoke("autotest_zapret", { zapretPath });
+        toast(res?.message || "Автоподбор завершён");
+        if (res?.results?.length) {
+          box.innerHTML = res.results.map((r) => {
+            const cls = r.selected ? "autotest-row best" : "autotest-row";
+            const yt = r.yt_ok ? `YT ${r.yt_ms ?? "OK"} мс` : "YT ✕";
+            const dc = r.dc_ok ? `DC ${r.dc_ms ?? "OK"} мс` : "DC ✕";
+            return `
+              <div class="${cls}">
+                <span class="at-name">${r.selected ? "★ " : ""}${escapeHtml(r.name)}</span>
+                <span class="at-metrics">
+                  <b style="color:${r.yt_ok ? "var(--emerald)" : "var(--rose)"}">${yt}</b>
+                  <b style="color:${r.dc_ok ? "var(--emerald)" : "var(--rose)"}">${dc}</b>
+                </span>
+              </div>
+            `;
+          }).join("");
+        } else {
+          box.innerHTML = `<div class="empty-hint">${escapeHtml(res?.message || "Нет результатов")}</div>`;
+        }
+        if (res?.chosen_path) {
+          $("zapretPathInput").value = res.chosen_path;
+          await loadSnapshot();
+        }
+        await loadToolsStatus(true);
+      } finally {
+        autotestBusy = false;
+        toolActionBusy = false;
+        setToolButtonsDisabled(false);
+        btn.textContent = "Автоподбор";
       }
     });
     $("btnProtectAllTools").addEventListener("click", () => {
@@ -1393,11 +1542,22 @@
         toast("Отметьте хотя бы одну категорию");
         return;
       }
-      toast("Очищаю выбранные кэши...");
-      const res = await invoke("clean_selected_caches", { keys });
-      toast(`Освобождено ${res.freed_mb} МБ (${res.count} объектов)`);
-      loadCaches();
-      loadSnapshot();
+      const runClean = async () => {
+        toast("Очищаю выбранные кэши...");
+        const res = await invoke("clean_selected_caches", { keys });
+        toast(`Освобождено ${res.freed_mb} МБ (${res.count} объектов)`);
+        loadCaches();
+        loadSnapshot();
+      };
+      if (keys.includes("recycle_bin")) {
+        openWarningModal(
+          "Очистить Корзину безвозвратно?",
+          "Вы выбрали <strong>Корзину Windows</strong>. Файлы из неё будут удалены окончательно без возможности восстановления.",
+          runClean
+        );
+        return;
+      }
+      await runClean();
     });
 
     // Settings
@@ -1435,10 +1595,9 @@
       $(id).addEventListener("change", (ev) => {
         const warn = RISKY_TOGGLE_WARNINGS[id];
         if (warn && ev.target.checked) {
-          cancelWarnAction = () => {
+          openWarningModal(warn.title, warn.body, saveToggles, () => {
             ev.target.checked = false;
-          };
-          openWarningModal(warn.title, warn.body, saveToggles);
+          });
           return;
         }
         saveToggles();
@@ -1461,14 +1620,20 @@
     $("optAutostart").addEventListener("change", async () => {
       const ok = await invoke("set_autostart", { enabled: $("optAutostart").checked });
       $("optAutostart").checked = ok;
+      if (snapshot) snapshot.autostart_enabled = ok;
       toast(ok ? "Автозапуск с правами администратора включён (Планировщик заданий)" : "Автозапуск выключен (или запрос прав отменён)");
     });
-    $("btnSaveHotkey").addEventListener("click", () => {
+    $("btnSaveHotkey").addEventListener("click", async () => {
       const hk = $("optHotkey").value.trim();
       if (!hk) return;
       const cfg = structuredClone(snapshot.config);
       cfg.hotkey = hk;
-      saveCfg(cfg, `Хоткей обновлён: ${hk}`);
+      await saveCfg(cfg);
+      if (snapshot?.hotkey_error) {
+        toast(snapshot.hotkey_error);
+      } else {
+        toast(`Хоткей обновлён: ${hk}`);
+      }
     });
     $("btnQuitApp").addEventListener("click", () => invoke("quit_app"));
 
@@ -1610,6 +1775,7 @@
           zapret_strategies: ["C:\\zapret\\general.bat", "C:\\zapret\\general (ALT).bat"],
           zapret_is_raw_exe: false,
           zapret_lists_dir: "C:\\zapret\\lists",
+          zapret_list_files: ["C:\\zapret\\lists\\list-general.txt", "C:\\zapret\\lists\\list-exclude.txt"],
           youtube_ping_ms: 142,
           discord_ping_ms: 186,
           youtube_check: { ok: true, status_code: 200, latency_ms: 142, detail: "HTTPS 200" },
@@ -1619,6 +1785,23 @@
       case "stop_tool": return { ok: true, message: "Остановлено (демо)" };
       case "restart_tool": return { ok: true, message: "Перезапущено (демо)" };
       case "repair_tools_network": return { ok: true, message: "DNS сброшен • Zapret перезапущен • YouTube: OK • Discord: OK" };
+      case "autotest_zapret": return {
+        ok: true,
+        message: "Выбрана лучшая стратегия: general.bat",
+        chosen_path: "C:\\zapret\\general.bat",
+        results: [
+          { path: "C:\\zapret\\general.bat", name: "general.bat", yt_ok: true, yt_ms: 142, dc_ok: true, dc_ms: 186, selected: true },
+          { path: "C:\\zapret\\general (ALT).bat", name: "general (ALT).bat", yt_ok: true, yt_ms: 210, dc_ok: false, dc_ms: null, selected: false },
+        ],
+      };
+      case "stop_autotest": return null;
+      case "open_list_file": return null;
+      case "open_tool_folder": return null;
+      case "pick_exe_file": return null;
+      case "pick_tool_file": return null;
+      case "purge_standby_list": return { ok: true, freed_mb: 512.0, message: "Освобождено ~512 МБ кэша ОЗУ (демо)" };
+      case "hide_to_tray": return null;
+      case "quit_app": return null;
       case "trim_background_ram": return { freed_mb: 421.3, count: 14 };
       case "clean_temp": return { freed_mb: 318.0, count: 204 };
       case "clean_selected_caches": return { freed_mb: 1380.8, count: 512 };

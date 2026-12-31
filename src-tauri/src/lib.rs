@@ -7,6 +7,7 @@ use config::AppConfig;
 use core::{AppSnapshot, GameBoosterController};
 use serde::Serialize;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -24,6 +25,8 @@ struct AppState {
     controller: Arc<GameBoosterController>,
     hotkey: Mutex<Option<GlobalHotkeyHandle>>,
     last_tray_sig: Mutex<String>,
+    autotest_cancel: Arc<AtomicBool>,
+    autotest_running: Arc<AtomicBool>,
 }
 
 #[derive(Serialize)]
@@ -172,13 +175,15 @@ fn update_tray(app: &AppHandle, state: &AppState) {
     }
 }
 
-fn bind_hotkey(app: AppHandle, state: &AppState, hotkey: &str) {
+fn bind_hotkey(app: AppHandle, state: &AppState, hotkey: &str) -> Option<String> {
     let mut slot = state.hotkey.lock().unwrap();
     if let Some(old) = slot.take() {
         old.stop();
     }
     let handle = app.clone();
     let handle_err = app.clone();
+    let err_slot = Arc::new(Mutex::new(None::<String>));
+    let err_slot_cb = err_slot.clone();
     *slot = GlobalHotkeyHandle::start(
         hotkey,
         move || {
@@ -186,6 +191,7 @@ fn bind_hotkey(app: AppHandle, state: &AppState, hotkey: &str) {
             st.controller.toggle_game_mode();
         },
         move |err_msg| {
+            *err_slot_cb.lock().unwrap() = Some(err_msg.clone());
             let st = handle_err.state::<AppState>();
             st.controller.log_message(&err_msg);
             let _ = handle_err
@@ -196,6 +202,9 @@ fn bind_hotkey(app: AppHandle, state: &AppState, hotkey: &str) {
                 .show();
         },
     );
+    let err = err_slot.lock().unwrap().clone();
+    state.controller.set_hotkey_error(err.clone());
+    err
 }
 
 // ─── Tauri IPC Commands ──────────────────────────────────────────────────────
@@ -476,6 +485,14 @@ async fn launch_tool(
 #[tauri::command]
 async fn stop_tool(state: State<'_, AppState>, tool: String) -> Result<ToolActionResponse, String> {
     let ctrl = state.controller.clone();
+    if tool == "tgws" {
+        // При ручной остановке выключаем watchdog, чтобы он не перезапустил прокси обратно
+        let mut cfg = ctrl.get_config();
+        if cfg.tools.tgws_watchdog {
+            cfg.tools.tgws_watchdog = false;
+            ctrl.reload_config(cfg);
+        }
+    }
     tauri::async_runtime::spawn_blocking(move || match we::stop_external_tool(&tool) {
         Ok(msg) => {
             let label = if tool == "zapret" { "Zapret" } else { "TG WS Proxy" };
@@ -569,6 +586,86 @@ async fn repair_tools_network(
     .map_err(|e| e.to_string())
 }
 
+#[derive(Serialize)]
+struct AutotestResponse {
+    ok: bool,
+    message: String,
+    chosen_path: Option<String>,
+    results: Vec<we::StrategyTestResult>,
+}
+
+#[tauri::command]
+async fn autotest_zapret(
+    state: State<'_, AppState>,
+    zapret_path: String,
+) -> Result<AutotestResponse, String> {
+    if state.autotest_running.swap(true, Ordering::SeqCst) {
+        return Ok(AutotestResponse {
+            ok: false,
+            message: "Автоподбор уже выполняется".to_string(),
+            chosen_path: None,
+            results: Vec::new(),
+        });
+    }
+    state.autotest_cancel.store(false, Ordering::SeqCst);
+    let cancel = state.autotest_cancel.clone();
+    let running = state.autotest_running.clone();
+    let ctrl = state.controller.clone();
+    let res = tauri::async_runtime::spawn_blocking(move || {
+        let out = we::autotest_zapret_strategies(&zapret_path, &cancel);
+        running.store(false, Ordering::SeqCst);
+        out
+    })
+    .await
+    .map_err(|e| {
+        state.autotest_running.store(false, Ordering::SeqCst);
+        e.to_string()
+    })?;
+
+    match res {
+        Ok((chosen, results)) => {
+            let msg = if let Some(ref p) = chosen {
+                let mut cfg = ctrl.get_config();
+                cfg.tools.zapret_path = p.clone();
+                ctrl.reload_config(cfg);
+                let name = std::path::Path::new(p)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(p);
+                let m = format!("Выбрана лучшая стратегия: {}", name);
+                ctrl.log_message(format!("Автоподбор Zapret: {}", m));
+                m
+            } else {
+                let m = "Ни одна стратегия не прошла HTTPS-проверку".to_string();
+                ctrl.log_message(format!("Автоподбор Zapret: {}", m));
+                m
+            };
+            Ok(AutotestResponse {
+                ok: chosen.is_some(),
+                message: msg,
+                chosen_path: chosen,
+                results,
+            })
+        }
+        Err(err) => Ok(AutotestResponse {
+            ok: false,
+            message: err,
+            chosen_path: None,
+            results: Vec::new(),
+        }),
+    }
+}
+
+#[tauri::command]
+fn stop_autotest(state: State<'_, AppState>) {
+    state.autotest_cancel.store(true, Ordering::SeqCst);
+}
+
+#[tauri::command]
+fn open_list_file(path: String) -> Result<(), String> {
+    we::open_text_file(&path)
+}
+
 #[tauri::command]
 fn open_tool_folder(path: String) -> Result<(), String> {
     we::open_in_explorer(&path)
@@ -589,22 +686,28 @@ async fn save_config(
     let ctrl = state.controller.clone();
     let old_hk = ctrl.get_config().hotkey;
     let saved_hk = cfg.hotkey.clone();
-    let snap = tauri::async_runtime::spawn_blocking(move || {
+    let mut snap = tauri::async_runtime::spawn_blocking(move || {
         let _ = ctrl.reload_config(cfg);
         ctrl.snapshot()
     })
     .await
     .map_err(|e| e.to_string())?;
     if saved_hk.trim() != old_hk && !saved_hk.trim().is_empty() {
-        bind_hotkey(app, &state, &snap.config.hotkey);
+        snap.hotkey_error = bind_hotkey(app, &state, &snap.config.hotkey);
     }
     Ok(snap)
 }
 
 #[tauri::command]
-fn set_autostart(enabled: bool) -> bool {
-    we::set_autostart(enabled);
-    we::is_autostart_enabled()
+fn set_autostart(state: State<'_, AppState>, enabled: bool) -> bool {
+    let _ = we::set_autostart(enabled);
+    let actual = we::is_autostart_enabled_cached();
+    state.controller.log_message(if actual {
+        "Автозапуск с Windows включён"
+    } else {
+        "Автозапуск с Windows выключен"
+    });
+    actual
 }
 
 #[tauri::command]
@@ -682,6 +785,8 @@ pub fn run() {
         controller: controller.clone(),
         hotkey: Mutex::new(None),
         last_tray_sig: Mutex::new(String::new()),
+        autotest_cancel: Arc::new(AtomicBool::new(false)),
+        autotest_running: Arc::new(AtomicBool::new(false)),
     };
 
     tauri::Builder::default()
@@ -706,6 +811,9 @@ pub fn run() {
             stop_tool,
             restart_tool,
             repair_tools_network,
+            autotest_zapret,
+            stop_autotest,
+            open_list_file,
             open_tool_folder,
             list_power_plans,
             save_config,

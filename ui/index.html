@@ -361,8 +361,12 @@
                 <select id="zapretStrategySelect" class="select-input tool-strategy-select" title="Выберите .bat-стратегию Zapret">
                   <option value="">Выберите .bat-стратегию...</option>
                 </select>
+                <button class="btn-ghost" id="btnAutotestZapret" title="Перебрать .bat-стратегии и выбрать лучшую по HTTPS YouTube/Discord">Автоподбор</button>
                 <button class="btn-ghost" id="btnOpenZapretLists" title="Открыть папку lists со списками доменов" style="display: none;">Списки</button>
               </div>
+
+              <div class="tool-lists-row" id="zapretListFilesRow" style="display: none;"></div>
+              <div class="autotest-box" id="zapretAutotestBox" style="display: none;"></div>
 
               <div class="tool-path-row">
                 <input type="text" id="zapretPathInput" class="text-input tool-path-input" placeholder="Путь к .bat-стратегии Zapret" />
@@ -402,6 +406,11 @@
                 <span class="chip chip-muted" id="toolTgwsLoop">Локальный прокси: —</span>
                 <button class="btn-chip-copy" id="btnCopyTgwsProxy" title="Скопировать адрес прокси" style="display: none;">Копировать</button>
               </div>
+
+              <label class="tool-watchdog-row" title="Автоматически перезапускать TG WS Proxy при падении (до 3 попыток за 2 мин; при ручной «Остановке» выключается)">
+                <input type="checkbox" id="optTgwsWatchdog" />
+                <span>Автоперезапуск (Watchdog) при падении</span>
+              </label>
 
               <div class="tool-path-row">
                 <input type="text" id="tgwsPathInput" class="text-input tool-path-input" placeholder="Путь к tgwsproxy.exe (подхватится сам при запуске)" />
@@ -454,7 +463,7 @@
           <div class="section-head">
             <div>
               <h2>Настройки и Журнал</h2>
-              <p>Конфигурация сохраняется в <code>config.json</code> рядом с программой и совместима с версией v1.</p>
+              <p>Конфигурация сохраняется в <code>config.json</code> рядом с программой.</p>
             </div>
           </div>
 

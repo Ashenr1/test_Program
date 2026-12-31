@@ -1,6 +1,6 @@
 [package]
 name = "game-priority-booster"
-version = "2.0.1"
+version = "2.0.2"
 description = "Приоритет Играм — Умный Игровой Режим и RAM Booster"
 edition = "2021"
 

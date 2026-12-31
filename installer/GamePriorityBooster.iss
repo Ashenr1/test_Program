@@ -1,6 +1,6 @@
 #define MyAppName "Приоритет Играм v2"
 #define MyAppShortName "GamePriorityBooster"
-#define MyAppVersion "2.0.1"
+#define MyAppVersion "2.0.2"
 #define MyAppPublisher "Ashenr1"
 #define MyAppExeName "Приоритет Играм v2.exe"
 #define MyAppURL "https://github.com/Ashenr1/test_Program"
@@ -38,7 +38,7 @@ Name: "russian"; MessagesFile: "compiler:Languages\Russian.isl"
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
 
 [Files]
-Source: "..\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\src-tauri\target\release\game-priority-booster.exe"; DestDir: "{app}"; DestName: "{#MyAppExeName}"; Flags: ignoreversion
 Source: "..\src-tauri\icons\icon.ico"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 

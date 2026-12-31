@@ -28,6 +28,8 @@ pub struct AppSnapshot {
     pub last_temp_freed_mb: f64,
     pub autostart_enabled: bool,
     pub is_admin: bool,
+    #[serde(default)]
+    pub hotkey_error: Option<String>,
     pub ram: we::RamStats,
     pub running_games: HashMap<String, RunningGameStatus>,
     pub config: AppConfig,
@@ -49,6 +51,7 @@ struct InnerState {
     prev_power_guid: String,
     last_freed_mb: f64,
     last_temp_freed_mb: f64,
+    hotkey_error: Option<String>,
     logs: VecDeque<String>,
 }
 
@@ -111,6 +114,7 @@ impl GameBoosterController {
                 prev_power_guid: String::new(),
                 last_freed_mb: 0.0,
                 last_temp_freed_mb: 0.0,
+                hotkey_error: None,
                 logs: initial_logs,
             }),
             transition_lock: Mutex::new(()),
@@ -248,11 +252,67 @@ impl GameBoosterController {
         self.inner.lock().unwrap().log("Мониторинг запущен (Rust engine)");
         let me = Arc::clone(self);
         thread::spawn(move || {
+            let mut tgws_retry_times: VecDeque<std::time::Instant> = VecDeque::new();
+            let mut tgws_last_try: Option<std::time::Instant> = None;
+            let mut tgws_cap_logged = false;
+
             while !*me.stopped.lock().unwrap() {
-                let (interval, auto_detect) = {
+                let (interval, auto_detect, tgws_watchdog, tgws_path) = {
                     let s = me.inner.lock().unwrap();
-                    (s.config.poll_interval_sec.max(2), s.config.auto_detect)
+                    (
+                        s.config.poll_interval_sec.max(2),
+                        s.config.auto_detect,
+                        s.config.tools.tgws_watchdog,
+                        s.config.tools.tgws_path.clone(),
+                    )
                 };
+
+                // Watchdog для TG WS Proxy: автоперезапуск при падении с защитой от зацикливания
+                if tgws_watchdog && !tgws_path.trim().is_empty() && std::path::Path::new(&tgws_path).exists() {
+                    let now = std::time::Instant::now();
+                    while let Some(&front) = tgws_retry_times.front() {
+                        if now.duration_since(front) > Duration::from_secs(120) {
+                            tgws_retry_times.pop_front();
+                        } else {
+                            break;
+                        }
+                    }
+                    let tgws_running = we::list_processes()
+                        .iter()
+                        .any(|p| we::is_tgws_exe(&p.name_lower));
+                    if tgws_running {
+                        tgws_cap_logged = false;
+                    } else {
+                        let cooldown_ok = tgws_last_try
+                            .map(|t| now.duration_since(t) >= Duration::from_secs(15))
+                            .unwrap_or(true);
+                        if cooldown_ok && tgws_retry_times.len() < 3 {
+                            tgws_last_try = Some(now);
+                            tgws_retry_times.push_back(now);
+                            match we::launch_external_tool(&tgws_path) {
+                                Ok(_) => me
+                                    .inner
+                                    .lock()
+                                    .unwrap()
+                                    .log("Watchdog: TG WS Proxy перезапущен автоматически"),
+                                Err(e) => me
+                                    .inner
+                                    .lock()
+                                    .unwrap()
+                                    .log(format!("Watchdog: не удалось запустить TG WS Proxy ({})", e)),
+                            }
+                            me.emit_change();
+                        } else if tgws_retry_times.len() >= 3 && !tgws_cap_logged {
+                            tgws_cap_logged = true;
+                            me.inner.lock().unwrap().log(
+                                "Watchdog: превышен лимит попыток запуска TG WS Proxy (3 за 2 мин) — пауза",
+                            );
+                            me.emit_change();
+                        }
+                    }
+                } else {
+                    tgws_cap_logged = false;
+                }
 
                 // Clear suppressed games that are no longer running
                 {
@@ -530,6 +590,11 @@ impl GameBoosterController {
         self.emit_change();
     }
 
+    pub fn set_hotkey_error(&self, err: Option<String>) {
+        self.inner.lock().unwrap().hotkey_error = err;
+        self.emit_change();
+    }
+
     pub fn update_game_paths(&self, found: &HashMap<String, String>) {
         let mut changed = false;
         let mut s = self.inner.lock().unwrap();
@@ -568,6 +633,7 @@ impl GameBoosterController {
             last_temp_freed_mb: s.last_temp_freed_mb,
             autostart_enabled: we::is_autostart_enabled_cached(),
             is_admin: we::is_elevated(),
+            hotkey_error: s.hotkey_error.clone(),
             ram,
             running_games,
             config: s.config.clone(),
@@ -809,7 +875,9 @@ impl GameBoosterController {
             s.last_freed_mb = freed;
         }
 
-        // Опциональная заморозка системных/оверлейных процессов (с возвратом при выходе)
+        // Опциональная заморозка системных/оверлейных процессов (с возвратом при выходе).
+        // Примечание: searchhost.exe входит в PROTECTED_SYSTEM_PROCS для защиты от случайных правил,
+        // но при явном включении тумблера optSuspendSearch замораживается осознанно с записью в recovery_state.
         let mut extra_targets: Vec<&str> = Vec::new();
         if suspend_amd {
             extra_targets.push("amdrsserv.exe");
