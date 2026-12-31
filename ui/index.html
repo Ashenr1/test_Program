@@ -320,6 +320,7 @@
               <p>Мониторинг, быстрый запуск/перезапуск и защита от заморозки во время Игрового режима.</p>
             </div>
             <div class="section-actions">
+              <button class="btn-secondary" id="btnRepairTools" title="Сбросить DNS, перезапустить Zapret с ожиданием WinDivert и проверить HTTPS">🔧 Починить сеть</button>
               <button class="btn-secondary" id="btnProtectAllTools">🛡 Всё в белый список</button>
               <button class="btn-accent" id="btnRefreshTools">↻ Обновить</button>
             </div>
@@ -347,12 +348,24 @@
               </div>
 
               <div class="tool-pings">
-                <span class="chip chip-muted" id="toolPingYt">YouTube: —</span>
-                <span class="chip chip-muted" id="toolPingDc">Discord: —</span>
+                <span class="chip chip-muted" id="toolPingYt">YouTube HTTPS: —</span>
+                <span class="chip chip-muted" id="toolPingDc">Discord HTTPS: —</span>
+                <span class="chip chip-muted" id="toolWinDivert">WinDivert: —</span>
+              </div>
+
+              <div class="tool-warn-banner" id="zapretRawWarn" style="display: none;">
+                Выбран голый <code>winws.exe</code> без аргументов — выберите <code>.bat</code>-стратегию ниже.
+              </div>
+
+              <div class="tool-strategy-row" id="zapretStrategyRow" style="display: none;">
+                <select id="zapretStrategySelect" class="select-input tool-strategy-select" title="Выберите .bat-стратегию Zapret">
+                  <option value="">Выберите .bat-стратегию...</option>
+                </select>
+                <button class="btn-ghost" id="btnOpenZapretLists" title="Открыть папку lists со списками доменов" style="display: none;">Списки</button>
               </div>
 
               <div class="tool-path-row">
-                <input type="text" id="zapretPathInput" class="text-input tool-path-input" placeholder="Путь к .bat / winws.exe (подхватится сам при запуске)" />
+                <input type="text" id="zapretPathInput" class="text-input tool-path-input" placeholder="Путь к .bat-стратегии Zapret" />
                 <button class="btn-ghost" id="btnPickZapret" title="Выбрать файл Zapret">Обзор</button>
                 <button class="btn-ghost" id="btnOpenZapretDir" title="Открыть папку">📁</button>
               </div>
@@ -387,6 +400,7 @@
               <div class="tool-pings">
                 <span class="chip chip-muted" id="toolTelegramState">Telegram: проверка...</span>
                 <span class="chip chip-muted" id="toolTgwsLoop">Локальный прокси: —</span>
+                <button class="btn-chip-copy" id="btnCopyTgwsProxy" title="Скопировать адрес прокси" style="display: none;">Копировать</button>
               </div>
 
               <div class="tool-path-row">

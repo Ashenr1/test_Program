@@ -1996,14 +1996,299 @@ pub struct ToolProcStatus {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HttpProbeResult {
+    pub ok: bool,
+    pub status_code: Option<u16>,
+    pub latency_ms: Option<u32>,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolsStatus {
     pub zapret: ToolProcStatus,
     pub tgws: ToolProcStatus,
     pub telegram_running: bool,
+    pub telegram_via_proxy: bool,
+    pub telegram_proxy_port: Option<u16>,
     pub atlas: ToolProcStatus,
     pub dns_widget: ToolProcStatus,
+    pub windivert_status: String,
+    pub zapret_service_name: String,
+    pub zapret_strategies: Vec<String>,
+    pub zapret_is_raw_exe: bool,
+    pub zapret_lists_dir: String,
     pub youtube_ping_ms: Option<u32>,
     pub discord_ping_ms: Option<u32>,
+    pub youtube_check: HttpProbeResult,
+    pub discord_check: HttpProbeResult,
+}
+
+const ZAPRET_SERVICE_CANDIDATES: &[&str] = &[
+    "zapret",
+    "zapret-discord-youtube",
+    "zapret_discord_youtube",
+];
+
+const HTTPS_PROBE_TTL_SEC: u64 = 15;
+static HTTPS_PROBE_CACHE: OnceLock<Mutex<Option<(Instant, HttpProbeResult, HttpProbeResult)>>> =
+    OnceLock::new();
+
+pub fn is_zapret_exe(name_lower: &str) -> bool {
+    name_lower == "winws.exe" || name_lower == "winws2.exe" || name_lower.starts_with("zapret")
+}
+
+pub fn is_tgws_exe(name_lower: &str) -> bool {
+    name_lower.contains("tgwsproxy")
+        || name_lower.contains("tg-ws-proxy")
+        || name_lower.contains("tg_ws_proxy")
+}
+
+pub fn is_raw_winws_exe(path_str: &str) -> bool {
+    let fname = Path::new(path_str.trim())
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+    fname == "winws.exe" || fname == "winws2.exe"
+}
+
+fn extract_exe_filename_lower(path_str: &str) -> Option<String> {
+    let p = Path::new(path_str.trim());
+    let name = p.file_name()?.to_str()?.to_lowercase();
+    if name.ends_with(".exe") {
+        Some(name)
+    } else {
+        None
+    }
+}
+
+fn detect_zapret_service() -> (String, String) {
+    let mut first_existing: Option<(String, String)> = None;
+    for svc in ZAPRET_SERVICE_CANDIDATES {
+        let st = query_windows_service_state(svc);
+        if !st.is_empty() {
+            if st == "RUNNING" || st == "PAUSED" || st == "STOP_PENDING" {
+                return ((*svc).to_string(), st);
+            }
+            if first_existing.is_none() {
+                first_existing = Some(((*svc).to_string(), st));
+            }
+        }
+    }
+    first_existing.unwrap_or_default()
+}
+
+fn query_windivert_status() -> String {
+    let mut best = String::new();
+    for drv in ["WinDivert", "WinDivert14"] {
+        let st = query_windows_service_state(drv);
+        if st == "RUNNING" || st == "STOP_PENDING" {
+            return st;
+        }
+        if !st.is_empty() && best.is_empty() {
+            best = st;
+        }
+    }
+    best
+}
+
+fn resolve_zapret_root(path_str: &str) -> Option<PathBuf> {
+    let trimmed = path_str.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let p = Path::new(trimmed);
+    let base = if p.is_file() {
+        p.parent()?
+    } else if p.is_dir() {
+        p
+    } else {
+        p.parent()?
+    };
+    let dir_name = base
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+    if dir_name == "bin" {
+        base.parent().map(|pp| pp.to_path_buf())
+    } else {
+        Some(base.to_path_buf())
+    }
+}
+
+pub fn discover_zapret_layout(path_str: &str) -> (Vec<String>, String) {
+    let Some(root) = resolve_zapret_root(path_str) else {
+        return (Vec::new(), String::new());
+    };
+    let mut strategies = Vec::new();
+    if let Ok(entries) = fs::read_dir(&root) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if !p.is_file() {
+                continue;
+            }
+            let ext = p
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_lowercase();
+            if ext != "bat" && ext != "cmd" {
+                continue;
+            }
+            let fname_low = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_lowercase();
+            if fname_low.starts_with("service")
+                || fname_low.starts_with("uninstall")
+                || fname_low.starts_with("remove")
+            {
+                continue;
+            }
+            strategies.push(p.to_string_lossy().to_string());
+        }
+    }
+    strategies.sort_by(|a, b| {
+        let an = Path::new(a)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_lowercase();
+        let bn = Path::new(b)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_lowercase();
+        let a_gen = an.starts_with("general");
+        let b_gen = bn.starts_with("general");
+        match (a_gen, b_gen) {
+            (true, false) => std::cmp::Ordering::Less,
+            (false, true) => std::cmp::Ordering::Greater,
+            _ => an.cmp(&bn),
+        }
+    });
+    let lists_dir = root.join("lists");
+    let lists_str = if lists_dir.is_dir() {
+        lists_dir.to_string_lossy().to_string()
+    } else {
+        String::new()
+    };
+    (strategies, lists_str)
+}
+
+pub fn probe_https(url: &str, timeout_sec: u32) -> HttpProbeResult {
+    let t0 = Instant::now();
+    let out = Command::new("curl.exe")
+        .args([
+            "-sS",
+            "-o",
+            "NUL",
+            "-w",
+            "%{http_code} %{time_total}",
+            "--connect-timeout",
+            "2",
+            "--max-time",
+            &timeout_sec.to_string(),
+            "-I",
+            url,
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+
+    match out {
+        Ok(o) => {
+            let stdout = String::from_utf8_lossy(&o.stdout).trim().to_string();
+            let parts: Vec<&str> = stdout.split_whitespace().collect();
+            let code = parts.first().and_then(|s| s.parse::<u16>().ok()).unwrap_or(0);
+            let time_s = parts.get(1).and_then(|s| s.parse::<f64>().ok());
+            let ms = time_s
+                .map(|s| (s * 1000.0).round() as u32)
+                .unwrap_or_else(|| (t0.elapsed().as_secs_f64() * 1000.0).round() as u32);
+            if code > 0 {
+                HttpProbeResult {
+                    ok: true,
+                    status_code: Some(code),
+                    latency_ms: Some(ms),
+                    detail: format!("HTTPS {}", code),
+                }
+            } else {
+                let err = win_ffi::oem_bytes_to_string(&o.stderr).trim().to_string();
+                let short = if err.to_lowercase().contains("timed out") || err.contains("(28)") {
+                    "TLS/DPI таймаут".to_string()
+                } else if err.to_lowercase().contains("reset") || err.contains("(35)") || err.contains("(56)") {
+                    "Соединение сброшено (DPI)".to_string()
+                } else if err.to_lowercase().contains("resolve") || err.contains("(6)") {
+                    "Ошибка DNS".to_string()
+                } else if !err.is_empty() {
+                    err.lines().next().unwrap_or("Недоступно").chars().take(60).collect()
+                } else {
+                    "Нет ответа HTTPS".to_string()
+                };
+                HttpProbeResult {
+                    ok: false,
+                    status_code: None,
+                    latency_ms: None,
+                    detail: short,
+                }
+            }
+        }
+        Err(_) => {
+            // Fallback на TCP если curl.exe недоступен
+            let host = url
+                .trim_start_matches("https://")
+                .trim_start_matches("http://")
+                .split('/')
+                .next()
+                .unwrap_or(url);
+            match measure_tcp_ping(host, 443, (timeout_sec as u64) * 1000) {
+                Some(ms) => HttpProbeResult {
+                    ok: true,
+                    status_code: None,
+                    latency_ms: Some(ms),
+                    detail: "TCP (без curl)".to_string(),
+                },
+                None => HttpProbeResult {
+                    ok: false,
+                    status_code: None,
+                    latency_ms: None,
+                    detail: "Таймаут".to_string(),
+                },
+            }
+        }
+    }
+}
+
+fn get_cached_https_probes(force: bool) -> (HttpProbeResult, HttpProbeResult) {
+    let lock = HTTPS_PROBE_CACHE.get_or_init(|| Mutex::new(None));
+    if !force {
+        if let Ok(guard) = lock.lock() {
+            if let Some((ts, ref yt, ref dc)) = *guard {
+                if ts.elapsed() < Duration::from_secs(HTTPS_PROBE_TTL_SEC) {
+                    return (yt.clone(), dc.clone());
+                }
+            }
+        }
+    }
+    let yt_h = thread::spawn(|| probe_https("https://www.youtube.com", 3));
+    let dc_h = thread::spawn(|| probe_https("https://discord.com/api/v9/gateway", 3));
+    let yt = yt_h.join().unwrap_or(HttpProbeResult {
+        ok: false,
+        status_code: None,
+        latency_ms: None,
+        detail: "Ошибка проверки".to_string(),
+    });
+    let dc = dc_h.join().unwrap_or(HttpProbeResult {
+        ok: false,
+        status_code: None,
+        latency_ms: None,
+        detail: "Ошибка проверки".to_string(),
+    });
+    if let Ok(mut guard) = lock.lock() {
+        *guard = Some((Instant::now(), yt.clone(), dc.clone()));
+    }
+    (yt, dc)
 }
 
 fn find_first_matching_proc(
@@ -2173,7 +2458,9 @@ fn query_windows_service_state(name: &str) -> String {
         return String::new();
     }
     let text = win_ffi::oem_bytes_to_string(&out.stdout).to_uppercase();
-    if text.contains("RUNNING") {
+    if text.contains("STOP_PENDING") {
+        "STOP_PENDING".to_string()
+    } else if text.contains("RUNNING") {
         "RUNNING".to_string()
     } else if text.contains("STOPPED") {
         "STOPPED".to_string()
@@ -2184,7 +2471,12 @@ fn query_windows_service_state(name: &str) -> String {
     }
 }
 
-pub fn get_tools_status(whitelist_vec: &[String]) -> ToolsStatus {
+pub fn get_tools_status(
+    whitelist_vec: &[String],
+    zapret_path_cfg: &str,
+    tgws_path_cfg: &str,
+    force_probe: bool,
+) -> ToolsStatus {
     let wl: HashSet<String> = whitelist_vec.iter().map(|s| s.to_lowercase()).collect();
     let procs = list_processes();
     let tcp_rows = get_tcp_connections_v4();
@@ -2192,29 +2484,64 @@ pub fn get_tools_status(whitelist_vec: &[String]) -> ToolsStatus {
     let mut zapret = find_first_matching_proc(
         &procs,
         &tcp_rows,
-        |n| n == "winws.exe" || n == "winws2.exe" || n.starts_with("zapret"),
+        is_zapret_exe,
         &wl,
     );
-    zapret.service_status = query_windows_service_state("zapret");
-    if !zapret.running && zapret.service_status == "RUNNING" {
+    let (svc_name, svc_state) = detect_zapret_service();
+    zapret.service_status = svc_state.clone();
+    if !zapret.running && svc_state == "RUNNING" {
         zapret.running = true;
-        zapret.exe_name = "zapret (служба)".to_string();
+        zapret.exe_name = format!("{} (служба)", svc_name);
     }
-    if zapret.exe_name.is_empty() {
-        zapret.whitelisted = wl.contains("winws.exe") || wl.contains("winws2.exe");
+    if zapret.exe_name.is_empty() || !zapret.running {
+        let cfg_z_exe = extract_exe_filename_lower(zapret_path_cfg);
+        zapret.whitelisted = wl.contains("winws.exe")
+            || wl.contains("winws2.exe")
+            || cfg_z_exe.as_deref().map(|e| wl.contains(e)).unwrap_or(false);
     }
+
+    let windivert_status = query_windivert_status();
+    let layout_seed = if !zapret_path_cfg.trim().is_empty() {
+        zapret_path_cfg
+    } else {
+        zapret.exe_path.as_str()
+    };
+    let (zapret_strategies, zapret_lists_dir) = discover_zapret_layout(layout_seed);
+    let zapret_is_raw_exe = is_raw_winws_exe(zapret_path_cfg);
 
     let mut tgws = find_first_matching_proc(
         &procs,
         &tcp_rows,
-        |n| n.contains("tgwsproxy") || n.contains("tg-ws-proxy") || n.contains("tg_ws_proxy"),
+        is_tgws_exe,
         &wl,
     );
-    if tgws.exe_name.is_empty() {
-        tgws.whitelisted = wl.contains("tgwsproxy.exe");
+    if tgws.exe_name.is_empty() || !tgws.running {
+        let cfg_t_exe = extract_exe_filename_lower(tgws_path_cfg);
+        tgws.whitelisted = wl.contains("tgwsproxy.exe")
+            || wl.contains("tgwsproxy_windows.exe")
+            || cfg_t_exe.as_deref().map(|e| wl.contains(e)).unwrap_or(false);
     }
 
-    let telegram_running = procs.iter().any(|p| p.name_lower == "telegram.exe");
+    let tg_pids: HashSet<u32> = procs
+        .iter()
+        .filter(|p| p.name_lower == "telegram.exe")
+        .map(|p| p.pid)
+        .collect();
+    let telegram_running = !tg_pids.is_empty();
+    let mut telegram_proxy_port: Option<u16> = None;
+    if telegram_running && !tgws.listening_ports.is_empty() {
+        for row in &tcp_rows {
+            if row.dwState == win_ffi::MIB_TCP_STATE_ESTAB && tg_pids.contains(&row.dwOwningPid) {
+                let rip = std::net::Ipv4Addr::from(row.dwRemoteAddr.to_ne_bytes());
+                let rport = u16::from_be((row.dwRemotePort & 0xFFFF) as u16);
+                if rip.is_loopback() && tgws.listening_ports.contains(&rport) {
+                    telegram_proxy_port = Some(rport);
+                    break;
+                }
+            }
+        }
+    }
+    let telegram_via_proxy = telegram_proxy_port.is_some();
 
     let mut atlas = find_first_matching_proc(
         &procs,
@@ -2236,17 +2563,25 @@ pub fn get_tools_status(whitelist_vec: &[String]) -> ToolsStatus {
         dns_widget.whitelisted = wl.contains("dnstraywidget.exe");
     }
 
-    let yt_h = thread::spawn(|| measure_tcp_ping("www.youtube.com", 443, 1300));
-    let dc_h = thread::spawn(|| measure_tcp_ping("discord.com", 443, 1300));
+    let (youtube_check, discord_check) = get_cached_https_probes(force_probe);
 
     ToolsStatus {
         zapret,
         tgws,
         telegram_running,
+        telegram_via_proxy,
+        telegram_proxy_port,
         atlas,
         dns_widget,
-        youtube_ping_ms: yt_h.join().ok().flatten(),
-        discord_ping_ms: dc_h.join().ok().flatten(),
+        windivert_status,
+        zapret_service_name: svc_name,
+        zapret_strategies,
+        zapret_is_raw_exe,
+        zapret_lists_dir,
+        youtube_ping_ms: youtube_check.latency_ms,
+        discord_ping_ms: discord_check.latency_ms,
+        youtube_check,
+        discord_check,
     }
 }
 
@@ -2258,6 +2593,9 @@ pub fn launch_external_tool(path_str: &str) -> Result<String, String> {
     let path = Path::new(trimmed);
     if !path.exists() {
         return Err(format!("Файл не найден: {}", trimmed));
+    }
+    if is_raw_winws_exe(trimmed) {
+        return Err("Нельзя запускать winws.exe / winws2.exe напрямую без аргументов — выберите .bat-стратегию в списке ниже".to_string());
     }
     let parent = path
         .parent()
@@ -2307,14 +2645,44 @@ pub fn launch_external_tool(path_str: &str) -> Result<String, String> {
     }
 }
 
+fn tool_has_running_procs(tool: &str) -> bool {
+    list_processes().into_iter().any(|p| match tool {
+        "zapret" => is_zapret_exe(&p.name_lower),
+        "tgws" => is_tgws_exe(&p.name_lower),
+        _ => false,
+    })
+}
+
+pub fn wait_tool_stopped(tool: &str, timeout_ms: u64) -> bool {
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    loop {
+        let proc_alive = tool_has_running_procs(tool);
+        let svc_busy = if tool == "zapret" {
+            let (_, st) = detect_zapret_service();
+            let wd = query_windivert_status();
+            st == "RUNNING" || st == "STOP_PENDING" || wd == "STOP_PENDING"
+        } else {
+            false
+        };
+        if !proc_alive && !svc_busy {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(180));
+    }
+}
+
 pub fn stop_external_tool(tool: &str) -> Result<String, String> {
     let mut stopped_any = false;
     let mut last_err = String::new();
 
     if tool == "zapret" {
-        if query_windows_service_state("zapret") == "RUNNING" {
+        let (svc_name, svc_state) = detect_zapret_service();
+        if !svc_name.is_empty() && (svc_state == "RUNNING" || svc_state == "PAUSED") {
             let out = Command::new("sc")
-                .args(["stop", "zapret"])
+                .args(["stop", &svc_name])
                 .creation_flags(CREATE_NO_WINDOW)
                 .output();
             if let Ok(o) = out {
@@ -2333,16 +2701,8 @@ pub fn stop_external_tool(tool: &str) -> Result<String, String> {
     let targets: Vec<u32> = procs
         .into_iter()
         .filter(|p| match tool {
-            "zapret" => {
-                p.name_lower == "winws.exe"
-                    || p.name_lower == "winws2.exe"
-                    || p.name_lower.starts_with("zapret")
-            }
-            "tgws" => {
-                p.name_lower.contains("tgwsproxy")
-                    || p.name_lower.contains("tg-ws-proxy")
-                    || p.name_lower.contains("tg_ws_proxy")
-            }
+            "zapret" => is_zapret_exe(&p.name_lower),
+            "tgws" => is_tgws_exe(&p.name_lower),
             _ => false,
         })
         .map(|p| p.pid)
@@ -2350,7 +2710,7 @@ pub fn stop_external_tool(tool: &str) -> Result<String, String> {
 
     for pid in targets {
         let out = Command::new("taskkill")
-            .args(["/F", "/PID", &pid.to_string()])
+            .args(["/T", "/F", "/PID", &pid.to_string()])
             .creation_flags(CREATE_NO_WINDOW)
             .output();
         match out {
@@ -2366,12 +2726,37 @@ pub fn stop_external_tool(tool: &str) -> Result<String, String> {
     }
 
     if stopped_any {
-        Ok("Остановлено".to_string())
+        let fully_stopped = wait_tool_stopped(tool, if tool == "zapret" { 5000 } else { 3000 });
+        if fully_stopped {
+            Ok("Остановлено".to_string())
+        } else {
+            Ok("Сигнал остановки отправлен (служба/WinDivert ещё выгружается)".to_string())
+        }
     } else if !last_err.is_empty() {
         Err(format!("Не удалось остановить (возможно нужны права администратора): {}", last_err))
     } else {
         Ok("Процесс не запущен".to_string())
     }
+}
+
+pub fn restart_external_tool(tool: &str, path_str: &str) -> Result<String, String> {
+    if path_str.trim().is_empty() {
+        return Err("Путь к файлу не задан".to_string());
+    }
+    if tool == "zapret" && is_raw_winws_exe(path_str) {
+        return Err("Нельзя перезапустить голый winws.exe / winws2.exe — выберите .bat-стратегию".to_string());
+    }
+    let stop_res = stop_external_tool(tool);
+    if let Err(err) = stop_res {
+        return Err(format!("Не удалось остановить перед рестартом: {}", err));
+    }
+    let stopped = wait_tool_stopped(tool, if tool == "zapret" { 5000 } else { 3000 });
+    if !stopped {
+        return Err("Процесс или драйвер WinDivert не завершился за 5 секунд (нужны права администратора?)".to_string());
+    }
+    thread::sleep(Duration::from_millis(300));
+    launch_external_tool(path_str)?;
+    Ok("Перезапущено".to_string())
 }
 
 pub fn open_in_explorer(path_str: &str) -> Result<(), String> {

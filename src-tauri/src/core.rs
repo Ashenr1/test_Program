@@ -78,7 +78,22 @@ pub struct GameBoosterController {
 
 impl GameBoosterController {
     pub fn new() -> Arc<Self> {
-        let cfg = config::load_config();
+        let mut cfg = config::load_config();
+        // Автоматическая защита сетевых утилит обхода (только если пользователь явно не добавил их в Eco/Паузу)
+        let mut wl_changed = false;
+        let eco_low: HashSet<String> = cfg.background_rules.eco.iter().map(|s| s.to_lowercase()).collect();
+        let susp_low: HashSet<String> = cfg.background_rules.suspend.iter().map(|s| s.to_lowercase()).collect();
+        let mut wl_low: HashSet<String> = cfg.background_rules.whitelist.iter().map(|s| s.to_lowercase()).collect();
+        for exe in ["winws.exe", "winws2.exe", "tgwsproxy.exe", "tgwsproxy_windows.exe"] {
+            if !wl_low.contains(exe) && !eco_low.contains(exe) && !susp_low.contains(exe) {
+                cfg.background_rules.whitelist.push(exe.to_string());
+                wl_low.insert(exe.to_string());
+                wl_changed = true;
+            }
+        }
+        if wl_changed {
+            let _ = config::save_config(&cfg);
+        }
         let initial_logs: VecDeque<String> = config::load_recent_logs(60).into_iter().collect();
         let ctrl = Arc::new(Self {
             inner: Mutex::new(InnerState {

@@ -887,26 +887,61 @@
     document.querySelectorAll(".tab-panel").forEach((p) => p.classList.toggle("active", p.id === `tab-${tab}`));
     if (tab === "processes") loadProcesses();
     if (tab === "network") probeNetwork();
-    if (tab === "tools") loadToolsStatus();
+    if (tab === "tools") loadToolsStatus(true);
     if (tab === "caches") loadCaches();
     if (tab === "settings") loadPowerPlans();
   }
 
   // ─── Zapret & TG WS Proxy Tab ─────────────────────────────────────────────
   let toolsBusy = false;
+  let toolActionBusy = false;
   let lastToolsStatus = null;
 
-  async function loadToolsStatus() {
+  function setToolButtonsDisabled(disabled) {
+    for (const id of [
+      "btnStartZapret",
+      "btnStopZapret",
+      "btnRestartZapret",
+      "btnStartTgws",
+      "btnStopTgws",
+      "btnRestartTgws",
+      "btnRepairTools",
+    ]) {
+      const el = $(id);
+      if (el) el.disabled = disabled;
+    }
+  }
+
+  async function loadToolsStatus(forceProbe = false) {
     if (toolsBusy) return;
     toolsBusy = true;
     try {
-      const st = await invoke("get_tools_status");
+      const st = await invoke("get_tools_status", { forceProbe: Boolean(forceProbe) });
       if (!st) return;
       lastToolsStatus = st;
       renderToolsStatus(st);
     } finally {
       toolsBusy = false;
     }
+  }
+
+  function renderHttpsChip(el, name, check, fallbackMs) {
+    if (check && typeof check === "object") {
+      if (check.ok) {
+        const msTxt = check.latency_ms != null ? `${check.latency_ms} мс` : "OK";
+        const codeTxt = check.status_code ? ` (${check.status_code})` : "";
+        el.textContent = `${name}: ${msTxt}${codeTxt}`;
+        el.style.color = rttColor(check.latency_ms);
+        el.title = check.detail || "HTTPS доступен";
+      } else {
+        el.textContent = `${name}: ${check.detail || "недоступен"}`;
+        el.style.color = "var(--rose)";
+        el.title = check.detail || "Нет HTTPS-ответа (возможна блокировка DPI)";
+      }
+      return;
+    }
+    el.textContent = fallbackMs != null ? `${name}: ${fallbackMs} мс` : `${name}: таймаут`;
+    el.style.color = rttColor(fallbackMs);
   }
 
   function renderToolsStatus(st) {
@@ -923,18 +958,59 @@
     $("zapretRam").textContent = z.running
       ? (z.ram_mb > 0 ? formatMb(z.ram_mb) : "админ")
       : "—";
-    $("zapretSvc").textContent = z.service_status || "нет службы";
+    const svcText = z.service_status
+      ? (st.zapret_service_name ? `${st.zapret_service_name}: ${z.service_status}` : z.service_status)
+      : "нет службы";
+    $("zapretSvc").textContent = svcText;
     $("zapretWl").textContent = z.whitelisted ? "Защищён" : "Не защищён";
     $("zapretWl").style.color = z.whitelisted ? "var(--emerald)" : "var(--amber)";
     if (document.activeElement !== $("zapretPathInput")) {
-      $("zapretPathInput").value = toolsCfg.zapret_path || z.exe_path || "";
+      $("zapretPathInput").value = toolsCfg.zapret_path || "";
     }
-    const ytEl = $("toolPingYt");
-    ytEl.textContent = st.youtube_ping_ms != null ? `YouTube: ${st.youtube_ping_ms} мс` : "YouTube: таймаут";
-    ytEl.style.color = rttColor(st.youtube_ping_ms);
-    const dcEl = $("toolPingDc");
-    dcEl.textContent = st.discord_ping_ms != null ? `Discord: ${st.discord_ping_ms} мс` : "Discord: таймаут";
-    dcEl.style.color = rttColor(st.discord_ping_ms);
+
+    renderHttpsChip($("toolPingYt"), "YouTube", st.youtube_check, st.youtube_ping_ms);
+    renderHttpsChip($("toolPingDc"), "Discord", st.discord_check, st.discord_ping_ms);
+
+    const wdEl = $("toolWinDivert");
+    const wd = st.windivert_status || "";
+    if (!wd) {
+      wdEl.textContent = "WinDivert: не активен";
+      wdEl.style.color = "var(--text-dim)";
+    } else if (wd === "RUNNING") {
+      wdEl.textContent = "WinDivert: RUNNING";
+      wdEl.style.color = "var(--emerald)";
+    } else if (wd === "STOP_PENDING") {
+      wdEl.textContent = "WinDivert: выгружается";
+      wdEl.style.color = "var(--amber)";
+    } else {
+      wdEl.textContent = `WinDivert: ${wd}`;
+      wdEl.style.color = "var(--text-faint)";
+    }
+
+    $("zapretRawWarn").style.display = st.zapret_is_raw_exe ? "block" : "none";
+
+    const strategies = Array.isArray(st.zapret_strategies) ? st.zapret_strategies : [];
+    const listsDir = st.zapret_lists_dir || "";
+    const stratRow = $("zapretStrategyRow");
+    const stratSel = $("zapretStrategySelect");
+    const listsBtn = $("btnOpenZapretLists");
+    listsBtn.style.display = listsDir ? "inline-flex" : "none";
+    listsBtn.dataset.listsDir = listsDir;
+    if (strategies.length > 0 || listsDir) {
+      stratRow.style.display = "flex";
+      const curPath = (toolsCfg.zapret_path || "").toLowerCase();
+      const opts = ['<option value="">Выберите .bat-стратегию...</option>']
+        .concat(strategies.map((p) => {
+          const name = p.split(/[\\/]/).pop();
+          const sel = p.toLowerCase() === curPath ? " selected" : "";
+          return `<option value="${escapeHtml(p)}"${sel}>${escapeHtml(name)}</option>`;
+        }));
+      if (document.activeElement !== stratSel) {
+        stratSel.innerHTML = opts.join("");
+      }
+    } else {
+      stratRow.style.display = "none";
+    }
 
     // TG WS Proxy
     const t = st.tgws;
@@ -952,13 +1028,33 @@
       $("tgwsPathInput").value = toolsCfg.tgws_path || t.exe_path || "";
     }
     const tgState = $("toolTelegramState");
-    tgState.textContent = st.telegram_running ? "Telegram: запущен" : "Telegram: не запущен";
-    tgState.style.color = st.telegram_running ? "var(--emerald)" : "var(--text-dim)";
+    if (!st.telegram_running) {
+      tgState.textContent = "Telegram: не запущен";
+      tgState.style.color = "var(--text-dim)";
+    } else if (st.telegram_via_proxy) {
+      tgState.textContent = `Telegram: через прокси (:${st.telegram_proxy_port})`;
+      tgState.style.color = "var(--emerald)";
+    } else if (t.running && t.listening_ports?.length) {
+      tgState.textContent = "Telegram: запущен (без прокси)";
+      tgState.style.color = "var(--amber)";
+    } else {
+      tgState.textContent = "Telegram: запущен";
+      tgState.style.color = "var(--text-dim)";
+    }
     const loopEl = $("toolTgwsLoop");
-    loopEl.textContent = t.listening_ports?.length
-      ? `Локальный прокси: 127.0.0.1:${t.listening_ports[0]}`
-      : "Локальный прокси: —";
-    loopEl.style.color = t.listening_ports?.length ? "var(--cyan)" : "var(--text-faint)";
+    const copyBtn = $("btnCopyTgwsProxy");
+    if (t.listening_ports?.length) {
+      const addr = `127.0.0.1:${t.listening_ports[0]}`;
+      loopEl.textContent = `Локальный прокси: ${addr}`;
+      loopEl.style.color = "var(--cyan)";
+      copyBtn.style.display = "inline-flex";
+      copyBtn.dataset.addr = addr;
+    } else {
+      loopEl.textContent = "Локальный прокси: —";
+      loopEl.style.color = "var(--text-faint)";
+      copyBtn.style.display = "none";
+      copyBtn.dataset.addr = "";
+    }
 
     // Chain summary
     const chain = [
@@ -992,36 +1088,72 @@
     await saveCfg(cfg);
   }
 
-  async function startTool(tool) {
+  async function resolveToolPath(tool) {
     const input = tool === "zapret" ? $("zapretPathInput") : $("tgwsPathInput");
     const cfgKey = tool === "zapret" ? "zapret_path" : "tgws_path";
     let path = input.value.trim();
     if (!path) {
       toast("Укажите путь к файлу (.bat или .exe)");
       const picked = await invoke("pick_tool_file", {
-        title: tool === "zapret" ? "Выберите файл Zapret (.bat / winws.exe)" : "Выберите TG WS Proxy (.exe / .bat)",
+        title: tool === "zapret" ? "Выберите .bat-стратегию Zapret" : "Выберите TG WS Proxy (.exe / .bat)",
       });
-      if (!picked) return;
+      if (!picked) return "";
       path = picked;
       input.value = path;
       await saveToolPath(cfgKey, path);
     } else {
       await saveToolPath(cfgKey, path);
     }
-    const res = await invoke("launch_tool", { tool, path });
-    toast(res?.ok ? `${tool === "zapret" ? "Zapret" : "TG WS Proxy"}: ${res.message}` : `Ошибка: ${res?.message}`);
-    setTimeout(loadToolsStatus, 900);
+    return path;
+  }
+
+  async function startTool(tool) {
+    if (toolActionBusy) return;
+    toolActionBusy = true;
+    setToolButtonsDisabled(true);
+    try {
+      const path = await resolveToolPath(tool);
+      if (!path) return;
+      const res = await invoke("launch_tool", { tool, path });
+      toast(res?.ok ? `${tool === "zapret" ? "Zapret" : "TG WS Proxy"}: ${res.message}` : `Ошибка: ${res?.message}`);
+      setTimeout(() => loadToolsStatus(true), 1100);
+    } finally {
+      setTimeout(() => {
+        toolActionBusy = false;
+        setToolButtonsDisabled(false);
+      }, 600);
+    }
   }
 
   async function stopTool(tool) {
-    const res = await invoke("stop_tool", { tool });
-    toast(res?.ok ? `${tool === "zapret" ? "Zapret" : "TG WS Proxy"}: ${res.message}` : `Ошибка: ${res?.message}`);
-    setTimeout(loadToolsStatus, 600);
+    if (toolActionBusy) return;
+    toolActionBusy = true;
+    setToolButtonsDisabled(true);
+    try {
+      const res = await invoke("stop_tool", { tool });
+      toast(res?.ok ? `${tool === "zapret" ? "Zapret" : "TG WS Proxy"}: ${res.message}` : `Ошибка: ${res?.message}`);
+      await loadToolsStatus(true);
+    } finally {
+      toolActionBusy = false;
+      setToolButtonsDisabled(false);
+    }
   }
 
   async function restartTool(tool) {
-    await stopTool(tool);
-    setTimeout(() => startTool(tool), 700);
+    if (toolActionBusy) return;
+    toolActionBusy = true;
+    setToolButtonsDisabled(true);
+    try {
+      const path = await resolveToolPath(tool);
+      if (!path) return;
+      toast(`Перезапускаю ${tool === "zapret" ? "Zapret" : "TG WS Proxy"} с ожиданием остановки...`);
+      const res = await invoke("restart_tool", { tool, path });
+      toast(res?.ok ? `${tool === "zapret" ? "Zapret" : "TG WS Proxy"}: ${res.message}` : `Ошибка: ${res?.message}`);
+      setTimeout(() => loadToolsStatus(true), 1100);
+    } finally {
+      toolActionBusy = false;
+      setToolButtonsDisabled(false);
+    }
   }
 
   // ─── Event Wiring ─────────────────────────────────────────────────────────
@@ -1144,8 +1276,46 @@
 
     // Zapret & TG WS Proxy tab
     $("btnRefreshTools").addEventListener("click", () => {
-      loadToolsStatus();
-      toast("Статус обновлён");
+      loadToolsStatus(true);
+      toast("Проверяю HTTPS и статус утилит...");
+    });
+    $("btnRepairTools").addEventListener("click", async () => {
+      if (toolActionBusy) return;
+      toolActionBusy = true;
+      setToolButtonsDisabled(true);
+      try {
+        toast("Сбрасываю DNS, перезапускаю Zapret и проверяю HTTPS...");
+        const zapretPath = $("zapretPathInput").value.trim();
+        const res = await invoke("repair_tools_network", { zapretPath });
+        toast(res?.message || "Проверка завершена");
+        await loadToolsStatus(true);
+      } finally {
+        toolActionBusy = false;
+        setToolButtonsDisabled(false);
+      }
+    });
+    $("zapretStrategySelect").addEventListener("change", async () => {
+      const p = $("zapretStrategySelect").value;
+      if (!p) return;
+      $("zapretPathInput").value = p;
+      await saveToolPath("zapret_path", p);
+      toast(`Выбрана стратегия: ${p.split(/[\\/]/).pop()}`);
+      loadToolsStatus(false);
+    });
+    $("btnOpenZapretLists").addEventListener("click", () => {
+      const dir = $("btnOpenZapretLists").dataset.listsDir;
+      if (!dir) return toast("Папка lists не найдена");
+      invoke("open_tool_folder", { path: dir });
+    });
+    $("btnCopyTgwsProxy").addEventListener("click", async () => {
+      const addr = $("btnCopyTgwsProxy").dataset.addr;
+      if (!addr) return;
+      try {
+        await navigator.clipboard.writeText(addr);
+        toast(`Скопировано: ${addr}`);
+      } catch {
+        toast(addr);
+      }
     });
     $("btnProtectAllTools").addEventListener("click", () => {
       const cfg = structuredClone(snapshot.config);
@@ -1176,14 +1346,15 @@
         cfg.background_rules.suspend = (cfg.background_rules.suspend || []).filter((x) => x.toLowerCase() !== e);
       }
       cfg.background_rules.whitelist = [...wl];
-      saveCfg(cfg, "Все сетевые утилиты добавлены в белый список").then(loadToolsStatus);
+      saveCfg(cfg, "Все сетевые утилиты добавлены в белый список").then(() => loadToolsStatus(false));
     });
     $("btnPickZapret").addEventListener("click", async () => {
-      const p = await invoke("pick_tool_file", { title: "Выберите файл Zapret (.bat / winws.exe)" });
+      const p = await invoke("pick_tool_file", { title: "Выберите .bat-стратегию Zapret" });
       if (!p) return;
       $("zapretPathInput").value = p;
       await saveToolPath("zapret_path", p);
       toast("Путь Zapret сохранён");
+      loadToolsStatus(false);
     });
     $("btnPickTgws").addEventListener("click", async () => {
       const p = await invoke("pick_tool_file", { title: "Выберите файл TG WS Proxy (.exe / .bat)" });
@@ -1427,16 +1598,27 @@
         return { ok: true, message: "Кэш сопоставителя DNS успешно очищен." };
       case "get_tools_status":
         return {
-          zapret: { running: true, pid: 4120, exe_name: "winws.exe", exe_path: "C:\\zapret\\winws.exe", ram_mb: 18.4, listening_ports: [], service_status: "RUNNING", whitelisted: false },
-          tgws: { running: true, pid: 6328, exe_name: "TgWsProxy.exe", exe_path: "C:\\TgWsProxy\\TgWsProxy.exe", ram_mb: 44.2, listening_ports: [1080], service_status: "", whitelisted: true },
+          zapret: { running: true, pid: 4120, exe_name: "winws.exe", exe_path: "C:\\zapret\\bin\\winws2.exe", ram_mb: 18.4, listening_ports: [], service_status: "RUNNING", whitelisted: true },
+          tgws: { running: true, pid: 6328, exe_name: "TgWsProxy_windows.exe", exe_path: "C:\\TgWsProxy\\TgWsProxy_windows.exe", ram_mb: 44.2, listening_ports: [1080], service_status: "", whitelisted: true },
           telegram_running: true,
+          telegram_via_proxy: true,
+          telegram_proxy_port: 1080,
           atlas: { running: false, pid: null, exe_name: "", exe_path: "", ram_mb: 0, listening_ports: [], service_status: "", whitelisted: false },
           dns_widget: { running: true, pid: 2912, exe_name: "DNSTrayWidget.exe", exe_path: "", ram_mb: 24.1, listening_ports: [], service_status: "", whitelisted: true },
-          youtube_ping_ms: 42,
-          discord_ping_ms: 56,
+          windivert_status: "RUNNING",
+          zapret_service_name: "zapret",
+          zapret_strategies: ["C:\\zapret\\general.bat", "C:\\zapret\\general (ALT).bat"],
+          zapret_is_raw_exe: false,
+          zapret_lists_dir: "C:\\zapret\\lists",
+          youtube_ping_ms: 142,
+          discord_ping_ms: 186,
+          youtube_check: { ok: true, status_code: 200, latency_ms: 142, detail: "HTTPS 200" },
+          discord_check: { ok: true, status_code: 200, latency_ms: 186, detail: "HTTPS 200" },
         };
       case "launch_tool": return { ok: true, message: "Запущено (демо)" };
       case "stop_tool": return { ok: true, message: "Остановлено (демо)" };
+      case "restart_tool": return { ok: true, message: "Перезапущено (демо)" };
+      case "repair_tools_network": return { ok: true, message: "DNS сброшен • Zapret перезапущен • YouTube: OK • Discord: OK" };
       case "trim_background_ram": return { freed_mb: 421.3, count: 14 };
       case "clean_temp": return { freed_mb: 318.0, count: 204 };
       case "clean_selected_caches": return { freed_mb: 1380.8, count: 512 };

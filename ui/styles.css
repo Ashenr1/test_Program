@@ -1772,6 +1772,59 @@ body.game-active .btn-primary-hero {
   gap: 7px;
 }
 
+.tool-warn-banner {
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--amber-soft);
+  border: 1px solid rgba(245, 158, 11, 0.35);
+  color: #fde68a;
+  font-size: 11.5px;
+  line-height: 1.35;
+}
+
+.tool-warn-banner code {
+  font-family: var(--mono);
+  font-size: 11px;
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: rgba(0, 0, 0, 0.25);
+}
+
+.tool-strategy-row {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+
+.tool-strategy-select {
+  flex: 1;
+  font-family: var(--mono);
+  font-size: 11.5px;
+}
+
+.btn-chip-copy {
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: rgba(6, 182, 212, 0.14);
+  border: 1px solid rgba(6, 182, 212, 0.35);
+  color: #67e8f9;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.15s, border-color 0.15s;
+}
+
+.btn-chip-copy:hover {
+  background: rgba(6, 182, 212, 0.24);
+  border-color: rgba(6, 182, 212, 0.55);
+}
+
+.tool-actions button:disabled,
+#btnRepairTools:disabled {
+  opacity: 0.5;
+  cursor: wait;
+}
+
 .chain-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));

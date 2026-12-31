@@ -50,7 +50,10 @@ impl Default for BackgroundRules {
             suspend: Vec::new(),
             whitelist: vec![
                 "discord.exe",
+                "winws.exe",
+                "winws2.exe",
                 "tgwsproxy.exe",
+                "tgwsproxy_windows.exe",
                 "dnstraywidget.exe",
                 "zerotier_desktop_ui.exe",
                 "audiodg.exe",

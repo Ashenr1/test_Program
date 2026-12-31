@@ -381,21 +381,44 @@ async fn flush_dns(state: State<'_, AppState>) -> Result<FlushDnsResponse, Strin
 }
 
 #[tauri::command]
-async fn get_tools_status(state: State<'_, AppState>) -> Result<we::ToolsStatus, String> {
+async fn get_tools_status(
+    state: State<'_, AppState>,
+    force_probe: Option<bool>,
+) -> Result<we::ToolsStatus, String> {
     let cfg = state.controller.get_config();
     let ctrl = state.controller.clone();
+    let force = force_probe.unwrap_or(false);
     tauri::async_runtime::spawn_blocking(move || {
-        let status = we::get_tools_status(&cfg.background_rules.whitelist);
-        // Автоподхват путей к запущенным Zapret и TG WS Proxy, если ещё не сохранены
+        let status = we::get_tools_status(
+            &cfg.background_rules.whitelist,
+            &cfg.tools.zapret_path,
+            &cfg.tools.tgws_path,
+            force,
+        );
+        // Автоподхват путей к запущенным Zapret (только .bat, не голый winws*.exe!) и TG WS Proxy
         let mut updated = cfg.clone();
         let mut changed = false;
-        if (updated.tools.zapret_path.is_empty() || !std::path::Path::new(&updated.tools.zapret_path).exists())
-            && !status.zapret.exe_path.is_empty()
-        {
-            updated.tools.zapret_path = status.zapret.exe_path.clone();
-            changed = true;
+        let z_missing = updated.tools.zapret_path.is_empty()
+            || !std::path::Path::new(&updated.tools.zapret_path).exists();
+        if z_missing {
+            if let Some(best_bat) = status
+                .zapret_strategies
+                .iter()
+                .find(|p| {
+                    std::path::Path::new(p)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .map(|n| n.eq_ignore_ascii_case("general.bat"))
+                        .unwrap_or(false)
+                })
+                .or_else(|| status.zapret_strategies.first())
+            {
+                updated.tools.zapret_path = best_bat.clone();
+                changed = true;
+            }
         }
-        if (updated.tools.tgws_path.is_empty() || !std::path::Path::new(&updated.tools.tgws_path).exists())
+        if (updated.tools.tgws_path.is_empty()
+            || !std::path::Path::new(&updated.tools.tgws_path).exists())
             && !status.tgws.exe_path.is_empty()
         {
             updated.tools.tgws_path = status.tgws.exe_path.clone();
@@ -466,6 +489,81 @@ async fn stop_tool(state: State<'_, AppState>, tool: String) -> Result<ToolActio
             ok: false,
             message: err,
         },
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn restart_tool(
+    state: State<'_, AppState>,
+    tool: String,
+    path: String,
+) -> Result<ToolActionResponse, String> {
+    let ctrl = state.controller.clone();
+    tauri::async_runtime::spawn_blocking(move || match we::restart_external_tool(&tool, &path) {
+        Ok(msg) => {
+            let label = if tool == "zapret" { "Zapret" } else { "TG WS Proxy" };
+            ctrl.log_message(format!("Перезапущен {}: {}", label, path));
+            ToolActionResponse {
+                ok: true,
+                message: msg,
+            }
+        }
+        Err(err) => ToolActionResponse {
+            ok: false,
+            message: err,
+        },
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn repair_tools_network(
+    state: State<'_, AppState>,
+    zapret_path: String,
+) -> Result<ToolActionResponse, String> {
+    let ctrl = state.controller.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut parts: Vec<String> = Vec::new();
+        match we::flush_dns_cache() {
+            Ok(_) => parts.push("DNS сброшен".to_string()),
+            Err(e) => parts.push(format!("DNS: {}", e)),
+        }
+        let z_path = zapret_path.trim();
+        if !z_path.is_empty() && std::path::Path::new(z_path).exists() && !we::is_raw_winws_exe(z_path) {
+            match we::restart_external_tool("zapret", z_path) {
+                Ok(_) => {
+                    parts.push("Zapret перезапущен".to_string());
+                    thread::sleep(Duration::from_millis(1200));
+                }
+                Err(e) => parts.push(format!("Zapret: {}", e)),
+            }
+        } else if we::is_raw_winws_exe(z_path) {
+            parts.push("Zapret: выберите .bat-стратегию".to_string());
+        }
+        let cfg = ctrl.get_config();
+        let status = we::get_tools_status(
+            &cfg.background_rules.whitelist,
+            &cfg.tools.zapret_path,
+            &cfg.tools.tgws_path,
+            true,
+        );
+        parts.push(format!(
+            "YouTube: {}",
+            if status.youtube_check.ok { "OK" } else { &status.youtube_check.detail }
+        ));
+        parts.push(format!(
+            "Discord: {}",
+            if status.discord_check.ok { "OK" } else { &status.discord_check.detail }
+        ));
+        let summary = parts.join(" • ");
+        ctrl.log_message(format!("Починка сети: {}", summary));
+        ToolActionResponse {
+            ok: status.youtube_check.ok || status.discord_check.ok,
+            message: summary,
+        }
     })
     .await
     .map_err(|e| e.to_string())
@@ -606,6 +704,8 @@ pub fn run() {
             pick_tool_file,
             launch_tool,
             stop_tool,
+            restart_tool,
+            repair_tools_network,
             open_tool_folder,
             list_power_plans,
             save_config,
