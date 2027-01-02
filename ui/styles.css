@@ -1825,6 +1825,44 @@ body.game-active .btn-primary-hero {
   cursor: wait;
 }
 
+.tool-lists-details {
+  border-radius: var(--radius-sm);
+}
+
+.tool-lists-summary {
+  cursor: pointer;
+  user-select: none;
+  font-size: 11.5px;
+  color: var(--text-dim);
+  padding: 2px 0;
+  list-style: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.tool-lists-summary::-webkit-details-marker {
+  display: none;
+}
+
+.tool-lists-summary::before {
+  content: "▸";
+  font-size: 10px;
+  transition: transform 0.15s ease;
+}
+
+.tool-lists-details[open] .tool-lists-summary::before {
+  transform: rotate(90deg);
+}
+
+.tool-lists-details[open] .tool-lists-row {
+  margin-top: 6px;
+}
+
+.tool-lists-summary:hover {
+  color: var(--text);
+}
+
 .tool-lists-row {
   display: flex;
   flex-wrap: wrap;

@@ -1083,10 +1083,13 @@
     }
 
     const listFiles = Array.isArray(st.zapret_list_files) ? st.zapret_list_files : [];
+    const listDetails = $("zapretListFilesDetails");
+    const listCount = $("zapretListFilesCount");
     const listRow = $("zapretListFilesRow");
     const listSig = listFiles.join("|");
     if (listFiles.length > 0) {
-      listRow.style.display = "flex";
+      listDetails.style.display = "block";
+      listCount.textContent = `(${listFiles.length})`;
       if (listSig !== lastListFilesSig) {
         lastListFilesSig = listSig;
         listRow.innerHTML = listFiles.map((fp) => {
@@ -1098,7 +1101,8 @@
         });
       }
     } else {
-      listRow.style.display = "none";
+      listDetails.style.display = "none";
+      listDetails.open = false;
     }
 
     if ($("optTgwsWatchdog")) {
