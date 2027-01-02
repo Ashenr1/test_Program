@@ -119,11 +119,24 @@
     while (arr.length > MAX_HIST) arr.shift();
   }
 
+  const lastSparkState = new Map();
+  let lastNetSeries = null;
+  let selectedNetId = null;
+
+  function measureSvgBox(svg, fallbackW, fallbackH) {
+    const rect = svg.getBoundingClientRect();
+    const W = Math.max(120, Math.round(rect.width > 10 ? rect.width : fallbackW));
+    const H = Math.max(fallbackH, Math.round(rect.height > 10 ? rect.height : fallbackH));
+    svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
+    svg.dataset.lastSize = `${W}x${H}`;
+    return { W, H };
+  }
+
   function drawSparkline(svgId, values, color, maxVal) {
     const svg = $(svgId);
     if (!svg) return;
-    const W = 180;
-    const H = 44;
+    lastSparkState.set(svgId, { values: values.slice(), color, maxVal });
+    const { W, H } = measureSvgBox(svg, 180, 44);
     if (!values.length) {
       svg.innerHTML = `<line x1="0" y1="${H - 4}" x2="${W}" y2="${H - 4}" stroke="rgba(148,163,184,0.16)" stroke-width="1.5"/>`;
       return;
@@ -609,8 +622,9 @@
       series.push({ id: item.id, label: item.label, color, samples });
       const canDel = !BUILTIN_NET_IDS.has(item.id);
       const isMain = item.host === curPingHost && Number(item.port) === curPingPort;
+      const isSel = selectedNetId === item.id;
       cardsHtml.push(`
-        <div class="net-card" style="--net-color:${color}">
+        <div class="net-card${isSel ? " selected" : ""}" data-net-select="${escapeHtml(item.id)}" style="--net-color:${color}" title="Кликните, чтобы показать только этот график">
           <div class="net-card-head">
             <div style="min-width:0">
               <div class="net-card-title">${escapeHtml(item.label)}</div>
@@ -650,8 +664,9 @@
           ? "таймаут"
           : `${atlas.ping_ms} мс`;
     const atlasRttCol = !atlas.running ? "var(--text-faint)" : !atlas.connected ? "var(--amber)" : rttColor(atlas.ping_ms);
+    const atlasSel = selectedNetId === "atlas";
     cardsHtml.push(`
-      <div class="net-card" style="--net-color:${atlasColor}">
+      <div class="net-card${atlasSel ? " selected" : ""}" data-net-select="atlas" style="--net-color:${atlasColor}" title="Кликните, чтобы показать только этот график">
         <div class="net-card-head">
           <div style="min-width:0">
             <div class="net-card-title">Atlas (авто)</div>
@@ -669,6 +684,14 @@
     `);
 
     grid.innerHTML = cardsHtml.join("");
+    grid.querySelectorAll("[data-net-select]").forEach((card) => {
+      card.addEventListener("click", (e) => {
+        if (e.target.closest("button")) return;
+        const id = card.dataset.netSelect;
+        selectedNetId = selectedNetId === id ? null : id;
+        renderNetwork();
+      });
+    });
     grid.querySelectorAll("[data-net-pin-host]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const host = btn.dataset.netPinHost;
@@ -695,13 +718,31 @@
     const svg = $("netChartSvg");
     const legend = $("netLegend");
     if (!svg || !legend) return;
+    lastNetSeries = series;
+
+    if (selectedNetId && !series.some((s) => s.id === selectedNetId)) {
+      selectedNetId = null;
+    }
 
     legend.innerHTML = series
-      .map((s) => `<span class="net-legend-item"><i class="net-legend-swatch" style="background:${s.color}"></i>${escapeHtml(s.label)}</span>`)
+      .map((s) => {
+        const cls = selectedNetId
+          ? (selectedNetId === s.id ? "net-legend-item active" : "net-legend-item dimmed")
+          : "net-legend-item";
+        return `<button type="button" class="${cls}" data-net-legend="${escapeHtml(s.id)}" title="${selectedNetId === s.id ? "Показать все графики" : "Показать только этот график"}"><i class="net-legend-swatch" style="background:${s.color}"></i>${escapeHtml(s.label)}</button>`;
+      })
       .join("");
+    legend.querySelectorAll("[data-net-legend]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const id = btn.dataset.netLegend;
+        selectedNetId = selectedNetId === id ? null : id;
+        renderNetwork();
+      });
+    });
 
-    const W = 760;
-    const H = 200;
+    const visibleSeries = selectedNetId ? series.filter((s) => s.id === selectedNetId) : series;
+
+    const { W, H } = measureSvgBox(svg, 760, 205);
     const padL = 38;
     const padR = 12;
     const padT = 14;
@@ -709,8 +750,11 @@
     const innerW = W - padL - padR;
     const innerH = H - padT - padB;
 
-    const allVals = series.flatMap((s) => s.samples.filter((v) => v != null));
-    const maxVal = Math.max(80, Math.ceil((Math.max(40, ...allVals) * 1.15) / 20) * 20);
+    const allVals = visibleSeries.flatMap((s) => s.samples.filter((v) => v != null));
+    const maxVal = Math.max(
+      selectedNetId ? 20 : 80,
+      Math.ceil((Math.max(selectedNetId ? 10 : 40, ...allVals) * 1.15) / 20) * 20
+    );
 
     let out = "";
     for (let g = 0; g <= 4; g++) {
@@ -720,7 +764,7 @@
       out += `<text x="${padL - 6}" y="${(y + 4).toFixed(1)}" text-anchor="end" fill="#61748a" font-size="10.5" font-family="Consolas,monospace">${lbl}</text>`;
     }
 
-    for (const s of series) {
+    for (const s of visibleSeries) {
       const n = s.samples.length;
       if (!n) continue;
       let d = "";
@@ -1826,8 +1870,38 @@
     }
   }
 
+  function initChartResizeObserver() {
+    if (typeof ResizeObserver === "undefined") return;
+    let rafId = 0;
+    const ro = new ResizeObserver((entries) => {
+      let changed = false;
+      for (const entry of entries) {
+        const el = entry.target;
+        const w = Math.round(entry.contentRect.width);
+        const h = Math.round(entry.contentRect.height);
+        if (w > 10 && h > 10 && el.dataset.lastSize !== `${w}x${h}`) {
+          changed = true;
+          break;
+        }
+      }
+      if (!changed || rafId) return;
+      rafId = requestAnimationFrame(() => {
+        rafId = 0;
+        for (const [id, st] of lastSparkState.entries()) {
+          drawSparkline(id, st.values, st.color, st.maxVal);
+        }
+        if (lastNetSeries) renderNetChart(lastNetSeries);
+      });
+    });
+    for (const id of ["sparkCpu", "sparkGpu", "sparkPing", "netChartSvg"]) {
+      const el = $(id);
+      if (el) ro.observe(el);
+    }
+  }
+
   // ─── Boot ─────────────────────────────────────────────────────────────────
   bindEvents();
+  initChartResizeObserver();
   loadSnapshot().then(() => {
     loadIcons();
     loadPowerPlans();
