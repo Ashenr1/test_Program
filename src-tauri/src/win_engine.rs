@@ -2036,6 +2036,8 @@ pub struct ToolsStatus {
     pub dns_widget: ToolProcStatus,
     pub windivert_status: String,
     pub zapret_service_name: String,
+    #[serde(default)]
+    pub zapret_active_strategy: String,
     pub zapret_strategies: Vec<String>,
     pub zapret_is_raw_exe: bool,
     pub zapret_lists_dir: String,
@@ -2626,6 +2628,33 @@ fn query_windows_service_state(name: &str) -> String {
     }
 }
 
+fn query_zapret_active_strategy(svc_name: &str) -> String {
+    if svc_name.is_empty() {
+        return String::new();
+    }
+    let key = format!(r"HKLM\SYSTEM\CurrentControlSet\Services\{}", svc_name);
+    let Ok(out) = Command::new("reg")
+        .args(["query", &key, "/v", "zapret-discord-youtube"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    else {
+        return String::new();
+    };
+    if !out.status.success() {
+        return String::new();
+    }
+    let text = win_ffi::oem_bytes_to_string(&out.stdout);
+    for line in text.lines() {
+        if let Some((_, rest)) = line.split_once("REG_SZ") {
+            let val = rest.trim();
+            if !val.is_empty() {
+                return val.to_string();
+            }
+        }
+    }
+    String::new()
+}
+
 pub fn get_tools_status(
     whitelist_vec: &[String],
     zapret_path_cfg: &str,
@@ -2643,6 +2672,7 @@ pub fn get_tools_status(
         &wl,
     );
     let (svc_name, svc_state) = detect_zapret_service();
+    let zapret_active_strategy = query_zapret_active_strategy(&svc_name);
     zapret.service_status = svc_state.clone();
     if !zapret.running && svc_state == "RUNNING" {
         zapret.running = true;
@@ -2730,6 +2760,7 @@ pub fn get_tools_status(
         dns_widget,
         windivert_status,
         zapret_service_name: svc_name,
+        zapret_active_strategy,
         zapret_strategies,
         zapret_is_raw_exe,
         zapret_lists_dir,

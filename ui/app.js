@@ -1025,6 +1025,19 @@
     renderHttpsChip($("toolPingYt"), "YouTube", st.youtube_check, st.youtube_ping_ms);
     renderHttpsChip($("toolPingDc"), "Discord", st.discord_check, st.discord_ping_ms);
 
+    const activeStratEl = $("toolZapretStrategy");
+    const activeStrat = (st.zapret_active_strategy || "").trim();
+    if (activeStrat) {
+      activeStratEl.style.display = "inline-flex";
+      activeStratEl.textContent = `Стратегия: ${activeStrat}`;
+      activeStratEl.style.color = z.running ? "var(--emerald)" : "var(--text-faint)";
+      activeStratEl.title = st.zapret_service_name
+        ? `Активная стратегия службы ${st.zapret_service_name}`
+        : "Активная стратегия Zapret";
+    } else {
+      activeStratEl.style.display = "none";
+    }
+
     const wdEl = $("toolWinDivert");
     const wd = st.windivert_status || "";
     if (!wd) {
